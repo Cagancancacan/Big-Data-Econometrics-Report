@@ -222,8 +222,8 @@ Explore the data to see how it distributed/looks.
 
 \begin{verbatim}
 ##            used  (Mb) gc trigger  (Mb) max used  (Mb)
-## Ncells  1416502  75.7    2975581 159.0  2244004 119.9
-## Vcells 38378452 292.9   85505669 652.4 81454990 621.5
+## Ncells  1416832  75.7    2983931 159.4  2244318 119.9
+## Vcells 38380964 292.9   85500386 652.4 81457502 621.5
 \end{verbatim}
 
 \begin{Shaded}
@@ -287,65 +287,145 @@ I remove the EEO Legal Boilerplate as well.
 
 \begin{Shaded}
 \begin{Highlighting}[]
-\NormalTok{binary }\OtherTok{\textless{}{-}} \ConstantTok{FALSE}
-
-\CommentTok{\# 1. Unigram leakage \& boilerplate (use * wildcards to catch all word forms before stemming)}
+\CommentTok{\# 1. Expanded unigram leakage \& non{-}skill boilerplate (wildcards match before stemming)}
 \NormalTok{leakage\_words }\OtherTok{\textless{}{-}} \FunctionTok{c}\NormalTok{(}
+  \CommentTok{\# Salary / compensation leakage}
   \StringTok{"salary"}\NormalTok{, }\StringTok{"salaries"}\NormalTok{, }\StringTok{"pay"}\NormalTok{, }\StringTok{"paid"}\NormalTok{, }\StringTok{"compensation"}\NormalTok{, }\StringTok{"base"}\NormalTok{, }\StringTok{"bonus"}\NormalTok{, }\StringTok{"bonuses"}\NormalTok{,}
   \StringTok{"usd"}\NormalTok{, }\StringTok{"dollar"}\NormalTok{, }\StringTok{"dollars"}\NormalTok{, }\StringTok{"hour"}\NormalTok{, }\StringTok{"hourly"}\NormalTok{, }\StringTok{"hr"}\NormalTok{, }\StringTok{"year"}\NormalTok{, }\StringTok{"years"}\NormalTok{, }\StringTok{"yearly"}\NormalTok{, }\StringTok{"yr"}\NormalTok{,}
   \StringTok{"annum"}\NormalTok{, }\StringTok{"annual"}\NormalTok{, }\StringTok{"annually"}\NormalTok{, }\StringTok{"month"}\NormalTok{, }\StringTok{"monthly"}\NormalTok{, }\StringTok{"week"}\NormalTok{, }\StringTok{"weekly"}\NormalTok{, }\StringTok{"k"}\NormalTok{,}
   \StringTok{"range"}\NormalTok{, }\StringTok{"rate"}\NormalTok{, }\StringTok{"rates"}\NormalTok{, }\StringTok{"ote"}\NormalTok{, }\StringTok{"commission"}\NormalTok{, }\StringTok{"commissions"}\NormalTok{, }\StringTok{"equity"}\NormalTok{,}
   \StringTok{"stipend"}\NormalTok{, }\StringTok{"401k"}\NormalTok{, }\StringTok{"401"}\NormalTok{, }\StringTok{"benefits"}\NormalTok{, }\StringTok{"competitive"}\NormalTok{, }\StringTok{"doe"}\NormalTok{,}
-  \StringTok{"eeo"}\NormalTok{, }\StringTok{"discrimin*"}\NormalTok{, }\StringTok{"race"}\NormalTok{, }\StringTok{"religion"}\NormalTok{, }\StringTok{"citizenship"}\NormalTok{, }\StringTok{"opportun*"}\NormalTok{, }\StringTok{"unlaw*"}
+  \CommentTok{\# EEO / ADA legal boilerplate}
+  \StringTok{"eeo"}\NormalTok{, }\StringTok{"discrimin*"}\NormalTok{, }\StringTok{"race"}\NormalTok{, }\StringTok{"religion"}\NormalTok{, }\StringTok{"citizenship"}\NormalTok{, }\StringTok{"opportun*"}\NormalTok{, }\StringTok{"unlaw*"}\NormalTok{,}
+  \StringTok{"accommod*"}\NormalTok{, }\StringTok{"disabl*"}\NormalTok{, }\StringTok{"protect*"}\NormalTok{, }\StringTok{"ancestri*"}\NormalTok{, }\StringTok{"equal*"}\NormalTok{, }\StringTok{"veteran*"}\NormalTok{, }\StringTok{"gender"}\NormalTok{,}
+  \CommentTok{\# Perks, schedules, and scraping/application noise}
+  \StringTok{"dental"}\NormalTok{, }\StringTok{"vision"}\NormalTok{, }\StringTok{"medic*"}\NormalTok{, }\StringTok{"perk*"}\NormalTok{, }\StringTok{"discount*"}\NormalTok{,}
+  \StringTok{"monday"}\NormalTok{, }\StringTok{"tuesday"}\NormalTok{, }\StringTok{"wednesday"}\NormalTok{, }\StringTok{"thursday"}\NormalTok{, }\StringTok{"friday"}\NormalTok{, }\StringTok{"saturday"}\NormalTok{, }\StringTok{"sunday"}\NormalTok{,}
+  \StringTok{"id"}\NormalTok{, }\StringTok{"resum*"}\NormalTok{, }\StringTok{"today"}\NormalTok{, }\StringTok{"readi*"}
 \NormalTok{)}
 
-\CommentTok{\# 2. Tokenize and build unigrams + bigrams}
+\CommentTok{\# 2. Tokenize with padding = TRUE to prevent non{-}adjacent words from forming artificial bigrams}
 \NormalTok{toks }\OtherTok{\textless{}{-}} \FunctionTok{corpus}\NormalTok{(jobs, }\AttributeTok{text\_field =} \StringTok{"full\_text"}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%}
   \FunctionTok{tokens}\NormalTok{(}\AttributeTok{remove\_punct =} \ConstantTok{TRUE}\NormalTok{, }\AttributeTok{remove\_numbers =} \ConstantTok{TRUE}\NormalTok{, }\AttributeTok{remove\_symbols =} \ConstantTok{TRUE}\NormalTok{, }\AttributeTok{remove\_url =} \ConstantTok{TRUE}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%}
   \FunctionTok{tokens\_tolower}\NormalTok{() }\SpecialCharTok{\%\textgreater{}\%}
-  \FunctionTok{tokens\_remove}\NormalTok{(}\FunctionTok{c}\NormalTok{(}\FunctionTok{stopwords}\NormalTok{(}\StringTok{"en"}\NormalTok{), leakage\_words)) }\SpecialCharTok{\%\textgreater{}\%}
+  \FunctionTok{tokens\_remove}\NormalTok{(}\FunctionTok{c}\NormalTok{(}\FunctionTok{stopwords}\NormalTok{(}\StringTok{"en"}\NormalTok{), leakage\_words), }\AttributeTok{padding =} \ConstantTok{TRUE}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%}
   \FunctionTok{tokens\_wordstem}\NormalTok{() }\SpecialCharTok{\%\textgreater{}\%}
   \FunctionTok{tokens\_ngrams}\NormalTok{(}\AttributeTok{n =} \DecValTok{1}\SpecialCharTok{:}\DecValTok{2}\NormalTok{)}
 
-\CommentTok{\# 3. Build DTM, remove bigram scraping artifacts, and trim sparsity}
-\NormalTok{dfm\_mat }\OtherTok{\textless{}{-}} \FunctionTok{dfm}\NormalTok{(toks) }\SpecialCharTok{\%\textgreater{}\%}
-  \FunctionTok{dfm\_remove}\NormalTok{(}\FunctionTok{c}\NormalTok{(}\StringTok{"job\_id"}\NormalTok{, }\StringTok{"job\_detail"}\NormalTok{, }\StringTok{"job\_shift"}\NormalTok{)) }\SpecialCharTok{\%\textgreater{}\%}
-  \FunctionTok{dfm\_trim}\NormalTok{(}\AttributeTok{min\_docfreq =} \FloatTok{0.01}\NormalTok{, }\AttributeTok{max\_docfreq =} \FloatTok{0.80}\NormalTok{, }\AttributeTok{docfreq\_type =} \StringTok{"prop"}\NormalTok{)}
+\CommentTok{\# Build untrimmed DFM and drop empty padding tokens + remaining bigram scraping artifacts}
+\NormalTok{dfm\_raw }\OtherTok{\textless{}{-}} \FunctionTok{dfm}\NormalTok{(toks) }\SpecialCharTok{\%\textgreater{}\%}
+  \FunctionTok{dfm\_remove}\NormalTok{(}\FunctionTok{c}\NormalTok{(}\StringTok{""}\NormalTok{, }\StringTok{"job\_id"}\NormalTok{, }\StringTok{"job\_detail"}\NormalTok{, }\StringTok{"job\_shift"}\NormalTok{, }\StringTok{"resum\_cover"}\NormalTok{))}
 
-\CommentTok{\# TF{-}IDF weighting (alternative: dfm\_weight(dfm\_mat, scheme = "boolean") for 0/1 presence)}
-\ControlFlowTok{if}\NormalTok{ (binary }\SpecialCharTok{==} \ConstantTok{FALSE}\NormalTok{) \{}
-\NormalTok{  X\_text }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_tfidf}\NormalTok{(dfm\_mat) }\SpecialCharTok{\%\textgreater{}\%} \FunctionTok{as}\NormalTok{(}\StringTok{"dgCMatrix"}\NormalTok{)}
-\NormalTok{\} }\ControlFlowTok{else}\NormalTok{ \{}
-\NormalTok{  X\_text\_bin }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_weight}\NormalTok{(dfm\_mat, }\AttributeTok{scheme =} \StringTok{"boolean"}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%} \FunctionTok{as}\NormalTok{(}\StringTok{"dgCMatrix"}\NormalTok{)}
-\NormalTok{\}}
+\CommentTok{\# 3. Train/test split BEFORE trimming \& TF{-}IDF to prevent data leakage}
+\FunctionTok{set.seed}\NormalTok{(}\DecValTok{42}\NormalTok{)}
+\NormalTok{train\_idx }\OtherTok{\textless{}{-}} \FunctionTok{sample}\NormalTok{(}\FunctionTok{seq\_len}\NormalTok{(}\FunctionTok{nrow}\NormalTok{(jobs)), }\AttributeTok{size =} \FunctionTok{floor}\NormalTok{(}\FloatTok{0.8} \SpecialCharTok{*} \FunctionTok{nrow}\NormalTok{(jobs)))}
+\end{Highlighting}
+\end{Shaded}
 
+Check how many features would stay based on the min\_docfreq chosen.
 
-\CommentTok{\# 4. Build sparse dummy matrix for controls (excluding intercept)}
-\NormalTok{X\_ctrl }\OtherTok{\textless{}{-}} \FunctionTok{sparse.model.matrix}\NormalTok{(}\SpecialCharTok{\textasciitilde{}}\NormalTok{ exp\_level }\SpecialCharTok{+}\NormalTok{ work\_type }\SpecialCharTok{+}\NormalTok{ remote }\SpecialCharTok{+}\NormalTok{ state, }\AttributeTok{data =}\NormalTok{ jobs)[, }\SpecialCharTok{{-}}\DecValTok{1}\NormalTok{]}
+\begin{Shaded}
+\begin{Highlighting}[]
+\FunctionTok{library}\NormalTok{(ggplot2)}
 
-\CommentTok{\# Combine controls + text into one matrix}
-\NormalTok{X\_full }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(X\_ctrl, X\_text)}
-\NormalTok{y      }\OtherTok{\textless{}{-}}\NormalTok{ jobs}\SpecialCharTok{$}\NormalTok{log\_wage}
+\CommentTok{\# 1. Compute document frequency proportion for every untrimmed feature (training set)}
+\NormalTok{dfm\_tr\_raw }\OtherTok{\textless{}{-}}\NormalTok{ dfm\_raw[train\_idx, ]}
+\NormalTok{prop\_freq  }\OtherTok{\textless{}{-}} \FunctionTok{docfreq}\NormalTok{(dfm\_tr\_raw) }\SpecialCharTok{/} \FunctionTok{ndoc}\NormalTok{(dfm\_tr\_raw)}
 
-\FunctionTok{cat}\NormalTok{(}\StringTok{"Untrimmed DTM features:"}\NormalTok{, }\FunctionTok{ncol}\NormalTok{(}\FunctionTok{dfm}\NormalTok{(toks)), }\StringTok{"| Trimmed p:"}\NormalTok{, }\FunctionTok{ncol}\NormalTok{(X\_full), }\StringTok{"}\SpecialCharTok{\textbackslash{}n}\StringTok{"}\NormalTok{)}
+\CommentTok{\# 2. Evaluate a grid of min\_docfreq cutoffs (keeping max\_docfreq = 0.80 fixed)}
+\NormalTok{cutoffs }\OtherTok{\textless{}{-}} \FunctionTok{c}\NormalTok{(}\FloatTok{0.0005}\NormalTok{, }\FloatTok{0.001}\NormalTok{, }\FloatTok{0.002}\NormalTok{, }\FloatTok{0.003}\NormalTok{, }\FloatTok{0.005}\NormalTok{, }\FloatTok{0.0075}\NormalTok{, }\FloatTok{0.01}\NormalTok{, }\FloatTok{0.015}\NormalTok{, }\FloatTok{0.02}\NormalTok{, }\FloatTok{0.03}\NormalTok{, }\FloatTok{0.05}\NormalTok{)}
+
+\NormalTok{vocab\_curve }\OtherTok{\textless{}{-}} \FunctionTok{data.frame}\NormalTok{(}
+  \AttributeTok{min\_docfreq =}\NormalTok{ cutoffs,}
+  \AttributeTok{n\_features  =} \FunctionTok{sapply}\NormalTok{(cutoffs, }\ControlFlowTok{function}\NormalTok{(c) }\FunctionTok{sum}\NormalTok{(prop\_freq }\SpecialCharTok{\textgreater{}=}\NormalTok{ c }\SpecialCharTok{\&}\NormalTok{ prop\_freq }\SpecialCharTok{\textless{}=} \FloatTok{0.80}\NormalTok{))}
+\NormalTok{)}
+\FunctionTok{print}\NormalTok{(vocab\_curve, }\AttributeTok{row.names =} \ConstantTok{FALSE}\NormalTok{)}
 \end{Highlighting}
 \end{Shaded}
 
 \begin{verbatim}
-## Untrimmed DTM features: 2494696 | Trimmed p: 4540
+##  min_docfreq n_features
+##       0.0005      63327
+##       0.0010      31404
+##       0.0020      15413
+##       0.0030      10307
+##       0.0050       6448
+##       0.0075       4468
+##       0.0100       3508
+##       0.0150       2525
+##       0.0200       2015
+##       0.0300       1480
+##       0.0500        996
 \end{verbatim}
 
 \begin{Shaded}
 \begin{Highlighting}[]
+\CommentTok{\# 3. Plot the retention curve}
+\FunctionTok{ggplot}\NormalTok{(vocab\_curve, }\FunctionTok{aes}\NormalTok{(}\AttributeTok{x =}\NormalTok{ min\_docfreq }\SpecialCharTok{*} \DecValTok{100}\NormalTok{, }\AttributeTok{y =}\NormalTok{ n\_features)) }\SpecialCharTok{+}
+  \FunctionTok{geom\_line}\NormalTok{(}\AttributeTok{color =} \StringTok{"\#1B4F72"}\NormalTok{, }\AttributeTok{linewidth =} \FloatTok{0.9}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{geom\_point}\NormalTok{(}\AttributeTok{color =} \StringTok{"\#1B4F72"}\NormalTok{, }\AttributeTok{size =} \FloatTok{2.4}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{geom\_vline}\NormalTok{(}\AttributeTok{xintercept =} \FunctionTok{c}\NormalTok{(}\FloatTok{0.5}\NormalTok{, }\FloatTok{1.0}\NormalTok{), }\AttributeTok{linetype =} \StringTok{"dashed"}\NormalTok{, }\AttributeTok{color =} \StringTok{"\#C0392B"}\NormalTok{, }\AttributeTok{linewidth =} \FloatTok{0.6}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{annotate}\NormalTok{(}\StringTok{"text"}\NormalTok{, }\AttributeTok{x =} \FloatTok{0.55}\NormalTok{, }\AttributeTok{y =} \FunctionTok{max}\NormalTok{(vocab\_curve}\SpecialCharTok{$}\NormalTok{n\_features) }\SpecialCharTok{*} \FloatTok{0.92}\NormalTok{,}
+           \AttributeTok{label =} \StringTok{"0.5\%"}\NormalTok{, }\AttributeTok{color =} \StringTok{"\#C0392B"}\NormalTok{, }\AttributeTok{hjust =} \DecValTok{0}\NormalTok{, }\AttributeTok{size =} \FloatTok{3.3}\NormalTok{, }\AttributeTok{fontface =} \StringTok{"bold"}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{annotate}\NormalTok{(}\StringTok{"text"}\NormalTok{, }\AttributeTok{x =} \FloatTok{1.05}\NormalTok{, }\AttributeTok{y =} \FunctionTok{max}\NormalTok{(vocab\_curve}\SpecialCharTok{$}\NormalTok{n\_features) }\SpecialCharTok{*} \FloatTok{0.82}\NormalTok{,}
+           \AttributeTok{label =} \StringTok{"1.0\%"}\NormalTok{, }\AttributeTok{color =} \StringTok{"\#C0392B"}\NormalTok{, }\AttributeTok{hjust =} \DecValTok{0}\NormalTok{, }\AttributeTok{size =} \FloatTok{3.3}\NormalTok{, }\AttributeTok{fontface =} \StringTok{"bold"}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{labs}\NormalTok{(}
+    \AttributeTok{title    =} \StringTok{"Vocabulary Size vs. Minimum Document Frequency Cutoff"}\NormalTok{,}
+    \AttributeTok{subtitle =} \StringTok{"Training Set Unigrams + Bigrams (max\_docfreq fixed at 80\%)"}\NormalTok{,}
+    \AttributeTok{x        =} \StringTok{"Minimum Document Frequency (\% of Job Postings)"}\NormalTok{,}
+    \AttributeTok{y        =} \StringTok{"Number of Retained Text Features (p)"}
+\NormalTok{  ) }\SpecialCharTok{+}
+  \FunctionTok{theme\_minimal}\NormalTok{(}\AttributeTok{base\_size =} \DecValTok{11}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{theme}\NormalTok{(}\AttributeTok{plot.title =} \FunctionTok{element\_text}\NormalTok{(}\AttributeTok{face =} \StringTok{"bold"}\NormalTok{))}
+\end{Highlighting}
+\end{Shaded}
+
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-4-1.pdf}}
+
+Create the training and testing DFM.
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# Trim vocabulary strictly on TRAINING data (lower min\_docfreq to 0.005 if you want rarer skills like "aws")}
+\NormalTok{dfm\_tr }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_trim}\NormalTok{(dfm\_raw[train\_idx, ], }\AttributeTok{min\_docfreq =} \FloatTok{0.005}\NormalTok{, }\AttributeTok{max\_docfreq =} \FloatTok{0.80}\NormalTok{, }\AttributeTok{docfreq\_type =} \StringTok{"prop"}\NormalTok{)}
+\NormalTok{dfm\_te }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_match}\NormalTok{(dfm\_raw[}\SpecialCharTok{{-}}\NormalTok{train\_idx, ], }\AttributeTok{features =} \FunctionTok{featnames}\NormalTok{(dfm\_tr))}
+
+\CommentTok{\# Compute IDF strictly on TRAINING data (base{-}10 log, matching quanteda::dfm\_tfidf default)}
+\NormalTok{idf\_tr }\OtherTok{\textless{}{-}} \FunctionTok{log10}\NormalTok{(}\FunctionTok{ndoc}\NormalTok{(dfm\_tr) }\SpecialCharTok{/} \FunctionTok{docfreq}\NormalTok{(dfm\_tr))}
+
+\CommentTok{\# Apply training IDF weights to both train and test sets (for prediction models)}
+\NormalTok{X\_text\_tr }\OtherTok{\textless{}{-}} \FunctionTok{as}\NormalTok{(dfm\_tr, }\StringTok{"dgCMatrix"}\NormalTok{) }\SpecialCharTok{\%*\%} \FunctionTok{Diagonal}\NormalTok{(}\AttributeTok{x =}\NormalTok{ idf\_tr)}
+\NormalTok{X\_text\_te }\OtherTok{\textless{}{-}} \FunctionTok{as}\NormalTok{(dfm\_te, }\StringTok{"dgCMatrix"}\NormalTok{) }\SpecialCharTok{\%*\%} \FunctionTok{Diagonal}\NormalTok{(}\AttributeTok{x =}\NormalTok{ idf\_tr)}
+\FunctionTok{colnames}\NormalTok{(X\_text\_tr) }\OtherTok{\textless{}{-}} \FunctionTok{colnames}\NormalTok{(X\_text\_te) }\OtherTok{\textless{}{-}} \FunctionTok{featnames}\NormalTok{(dfm\_tr)}
+
+\CommentTok{\# Binary 0/1 presence matrices (for PDS/DSL inference and optionally Tree{-}Guided Aggregation)}
+\NormalTok{dfm\_all\_matched }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_match}\NormalTok{(dfm\_raw, }\AttributeTok{features =} \FunctionTok{featnames}\NormalTok{(dfm\_tr))}
+\NormalTok{X\_text\_bin    }\OtherTok{\textless{}{-}} \FunctionTok{dfm\_weight}\NormalTok{(dfm\_all\_matched, }\AttributeTok{scheme =} \StringTok{"boolean"}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%} \FunctionTok{as}\NormalTok{(}\StringTok{"dgCMatrix"}\NormalTok{)}
+\NormalTok{X\_text\_bin\_tr }\OtherTok{\textless{}{-}}\NormalTok{ X\_text\_bin[train\_idx, ]}
+\NormalTok{X\_text\_bin\_te }\OtherTok{\textless{}{-}}\NormalTok{ X\_text\_bin[}\SpecialCharTok{{-}}\NormalTok{train\_idx, ]}
+
+\CommentTok{\# 4. Build sparse dummy matrix for controls (excluding intercept)}
+\NormalTok{X\_ctrl }\OtherTok{\textless{}{-}} \FunctionTok{sparse.model.matrix}\NormalTok{(}\SpecialCharTok{\textasciitilde{}}\NormalTok{ exp\_level }\SpecialCharTok{+}\NormalTok{ work\_type }\SpecialCharTok{+}\NormalTok{ remote }\SpecialCharTok{+}\NormalTok{ state, }\AttributeTok{data =}\NormalTok{ jobs)[, }\SpecialCharTok{{-}}\DecValTok{1}\NormalTok{]}
+\NormalTok{y      }\OtherTok{\textless{}{-}}\NormalTok{ jobs}\SpecialCharTok{$}\NormalTok{log\_wage}
+
+\CommentTok{\# Assemble train/test matrices for downstream models}
+\NormalTok{X\_tr }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(X\_ctrl[train\_idx, ],  X\_text\_tr)}
+\NormalTok{X\_te }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(X\_ctrl[}\SpecialCharTok{{-}}\NormalTok{train\_idx, ], X\_text\_te)}
+\NormalTok{y\_tr }\OtherTok{\textless{}{-}}\NormalTok{ y[train\_idx]}
+\NormalTok{y\_te }\OtherTok{\textless{}{-}}\NormalTok{ y[}\SpecialCharTok{{-}}\NormalTok{train\_idx]}
+
 \NormalTok{p\_ctrl }\OtherTok{\textless{}{-}} \FunctionTok{ncol}\NormalTok{(X\_ctrl)}
-\NormalTok{p\_text }\OtherTok{\textless{}{-}} \FunctionTok{ncol}\NormalTok{(X\_text)}
-\FunctionTok{cat}\NormalTok{(}\StringTok{"Controls:"}\NormalTok{, p\_ctrl, }\StringTok{"| Text features:"}\NormalTok{, p\_text, }\StringTok{"| Total p:"}\NormalTok{, }\FunctionTok{ncol}\NormalTok{(X\_full), }\StringTok{"}\SpecialCharTok{\textbackslash{}n}\StringTok{"}\NormalTok{)}
+\NormalTok{p\_text }\OtherTok{\textless{}{-}} \FunctionTok{ncol}\NormalTok{(X\_text\_tr)}
+\FunctionTok{cat}\NormalTok{(}\StringTok{"Untrimmed DTM features:"}\NormalTok{, }\FunctionTok{ncol}\NormalTok{(dfm\_raw), }\StringTok{"| Trimmed text p:"}\NormalTok{, p\_text,}
+    \StringTok{"| Controls:"}\NormalTok{, p\_ctrl, }\StringTok{"| Total p:"}\NormalTok{, }\FunctionTok{ncol}\NormalTok{(X\_tr), }\StringTok{"}\SpecialCharTok{\textbackslash{}n}\StringTok{"}\NormalTok{)}
 \end{Highlighting}
 \end{Shaded}
 
 \begin{verbatim}
-## Controls: 64 | Text features: 4476 | Total p: 4540
+## Untrimmed DTM features: 1663043 | Trimmed text p: 6448 | Controls: 64 | Total p: 6512
 \end{verbatim}
+
+\section{Penalised Regressions}\label{penalised-regressions}
 
 First penalised regression models.
 
@@ -377,12 +457,6 @@ First penalised regression models.
 \begin{Highlighting}[]
 \FunctionTok{library}\NormalTok{(Matrix)}
 
-\FunctionTok{set.seed}\NormalTok{(}\DecValTok{42}\NormalTok{)}
-\NormalTok{train\_idx }\OtherTok{\textless{}{-}} \FunctionTok{sample}\NormalTok{(}\FunctionTok{seq\_len}\NormalTok{(}\FunctionTok{nrow}\NormalTok{(X\_full)), }\AttributeTok{size =} \FunctionTok{floor}\NormalTok{(}\FloatTok{0.8} \SpecialCharTok{*} \FunctionTok{nrow}\NormalTok{(X\_full)))}
-
-\NormalTok{X\_tr }\OtherTok{\textless{}{-}}\NormalTok{ X\_full[train\_idx, ];  X\_te }\OtherTok{\textless{}{-}}\NormalTok{ X\_full[}\SpecialCharTok{{-}}\NormalTok{train\_idx, ]}
-\NormalTok{y\_tr }\OtherTok{\textless{}{-}}\NormalTok{ y[train\_idx];         y\_te }\OtherTok{\textless{}{-}}\NormalTok{ y[}\SpecialCharTok{{-}}\NormalTok{train\_idx]}
-
 \CommentTok{\# Keep controls unpenalized (0), penalize text features (1)}
 \NormalTok{pf\_base }\OtherTok{\textless{}{-}} \FunctionTok{c}\NormalTok{(}\FunctionTok{rep}\NormalTok{(}\DecValTok{0}\NormalTok{, p\_ctrl), }\FunctionTok{rep}\NormalTok{(}\DecValTok{1}\NormalTok{, p\_text))}
 
@@ -403,7 +477,7 @@ First penalised regression models.
 
 \CommentTok{\# Adaptive Lasso (Ridge initial weights on text columns)}
 \NormalTok{ridge\_coefs  }\OtherTok{\textless{}{-}} \FunctionTok{as.numeric}\NormalTok{(}\FunctionTok{coef}\NormalTok{(cv\_ridge, }\AttributeTok{s =} \StringTok{"lambda.min"}\NormalTok{))[}\SpecialCharTok{{-}}\DecValTok{1}\NormalTok{]}
-\NormalTok{adapt\_w\_text }\OtherTok{\textless{}{-}} \DecValTok{1} \SpecialCharTok{/}\NormalTok{ (}\FunctionTok{abs}\NormalTok{(ridge\_coefs[(p\_ctrl }\SpecialCharTok{+} \DecValTok{1}\NormalTok{)}\SpecialCharTok{:}\FunctionTok{ncol}\NormalTok{(X\_full)]) }\SpecialCharTok{+} \FloatTok{1e{-}7}\NormalTok{)}
+\NormalTok{adapt\_w\_text }\OtherTok{\textless{}{-}} \DecValTok{1} \SpecialCharTok{/}\NormalTok{ (}\FunctionTok{abs}\NormalTok{(ridge\_coefs[(p\_ctrl }\SpecialCharTok{+} \DecValTok{1}\NormalTok{)}\SpecialCharTok{:}\FunctionTok{ncol}\NormalTok{(X\_tr)]) }\SpecialCharTok{+} \FloatTok{1e{-}7}\NormalTok{)}
 \NormalTok{pf\_adapt     }\OtherTok{\textless{}{-}} \FunctionTok{c}\NormalTok{(}\FunctionTok{rep}\NormalTok{(}\DecValTok{0}\NormalTok{, p\_ctrl), adapt\_w\_text)}
 \NormalTok{cv\_adapt     }\OtherTok{\textless{}{-}} \FunctionTok{cv.glmnet}\NormalTok{(X\_tr, y\_tr, }\AttributeTok{alpha =} \DecValTok{1}\NormalTok{, }\AttributeTok{penalty.factor =}\NormalTok{ pf\_adapt)}
 
@@ -414,14 +488,13 @@ First penalised regression models.
 \end{Highlighting}
 \end{Shaded}
 
+\section{Factor Models}\label{factor-models}
+
 Now factor models.
 
 \begin{Shaded}
 \begin{Highlighting}[]
 \CommentTok{\# {-}{-}{-} 2. Factor{-}Augmented Regression (Unsupervised PCA via irlba) {-}{-}{-}}
-\NormalTok{X\_text\_tr }\OtherTok{\textless{}{-}}\NormalTok{ X\_text[train\_idx, ]}
-\NormalTok{X\_text\_te }\OtherTok{\textless{}{-}}\NormalTok{ X\_text[}\SpecialCharTok{{-}}\NormalTok{train\_idx, ]}
-
 \NormalTok{r\_max   }\OtherTok{\textless{}{-}} \DecValTok{50}
 \NormalTok{pca\_fit }\OtherTok{\textless{}{-}} \FunctionTok{prcomp\_irlba}\NormalTok{(X\_text\_tr, }\AttributeTok{n =}\NormalTok{ r\_max, }\AttributeTok{center =} \ConstantTok{TRUE}\NormalTok{, }\AttributeTok{scale. =} \ConstantTok{TRUE}\NormalTok{)}
 \NormalTok{F\_tr    }\OtherTok{\textless{}{-}}\NormalTok{ pca\_fit}\SpecialCharTok{$}\NormalTok{x}
@@ -525,7 +598,7 @@ Now factor models.
 
 \begin{verbatim}
 ##    M=1    M=2    M=3    M=5    M=8   M=10   M=15   M=20   M=25   M=30 
-## 0.1488 0.1321 0.1229 0.1136 0.1145 0.1176 0.1231 0.1259 0.1274 0.1281
+## 0.1460 0.1295 0.1210 0.1126 0.1135 0.1175 0.1287 0.1355 0.1393 0.1413
 \end{verbatim}
 
 \begin{Shaded}
@@ -583,7 +656,7 @@ Scree plot.
 \end{Shaded}
 
 \begin{verbatim}
-## Top 30 PCs explain 12.09% of total variance in X_text (Top 50: 15.50%)
+## Top 30 PCs explain 10.23% of total variance in X_text (Top 50: 13.18%)
 \end{verbatim}
 
 \begin{Shaded}
@@ -603,7 +676,7 @@ Scree plot.
 \end{Highlighting}
 \end{Shaded}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-6-1.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-8-1.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -642,15 +715,15 @@ The performance table.
 \begin{verbatim}
 ##                   MSPE OOS_R2
 ## Baseline_OLS    0.1987 0.3250
-## Full_OLS        0.1117 0.6206
-## Factor_PCA_30   0.1351 0.5411
-## Factor_PLS_CV   0.1074 0.6351
-## Ridge           0.0992 0.6630
-## Lasso           0.1006 0.6582
-## Elastic_Net     0.1006 0.6582
-## Adaptive_Lasso  0.1031 0.6498
-## Hybrid_FA_Lasso 0.1004 0.6589
-## Hybrid_FA_ENet  0.1004 0.6589
+## Full_OLS        0.1196 0.5938
+## Factor_PCA_30   0.1380 0.5311
+## Factor_PLS_CV   0.1074 0.6350
+## Ridge           0.0963 0.6729
+## Lasso           0.0976 0.6683
+## Elastic_Net     0.0976 0.6683
+## Adaptive_Lasso  0.1011 0.6566
+## Hybrid_FA_Lasso 0.0973 0.6694
+## Hybrid_FA_ENet  0.0973 0.6693
 \end{verbatim}
 
 \begin{Shaded}
@@ -659,7 +732,7 @@ The performance table.
 \end{Highlighting}
 \end{Shaded}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-7-1.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-9-1.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -667,7 +740,7 @@ The performance table.
 \end{Highlighting}
 \end{Shaded}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-7-2.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-9-2.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -678,7 +751,7 @@ The performance table.
 \end{Highlighting}
 \end{Shaded}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-7-3.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-9-3.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -696,7 +769,7 @@ The performance table.
 \end{Shaded}
 
 \begin{verbatim}
-## Non-zero text terms -> Ridge: 4476 | Elastic Net: 2319 | Lasso: 2314 | Adaptive Lasso: 1993
+## Non-zero text terms -> Ridge: 6448 | Elastic Net: 2846 | Lasso: 2660 | Adaptive Lasso: 2572
 \end{verbatim}
 
 \begin{Shaded}
@@ -704,7 +777,7 @@ The performance table.
 \CommentTok{\# 2. Sanity check: inspect the top 15 positive and negative Lasso text coefficients}
 \NormalTok{lasso\_b }\OtherTok{\textless{}{-}} \FunctionTok{as.numeric}\NormalTok{(}\FunctionTok{coef}\NormalTok{(cv\_lasso, }\AttributeTok{s =} \StringTok{"lambda.min"}\NormalTok{))[}\SpecialCharTok{{-}}\DecValTok{1}\NormalTok{]}
 \NormalTok{text\_b  }\OtherTok{\textless{}{-}}\NormalTok{ lasso\_b[(p\_ctrl }\SpecialCharTok{+} \DecValTok{1}\NormalTok{)}\SpecialCharTok{:}\FunctionTok{length}\NormalTok{(lasso\_b)]}
-\FunctionTok{names}\NormalTok{(text\_b) }\OtherTok{\textless{}{-}} \FunctionTok{colnames}\NormalTok{(X\_text)}
+\FunctionTok{names}\NormalTok{(text\_b) }\OtherTok{\textless{}{-}} \FunctionTok{colnames}\NormalTok{(X\_text\_tr)}
 
 \FunctionTok{cat}\NormalTok{(}\StringTok{"}\SpecialCharTok{\textbackslash{}n}\StringTok{Top 15 Highest{-}Wage Terms:}\SpecialCharTok{\textbackslash{}n}\StringTok{"}\NormalTok{)}
 \end{Highlighting}
@@ -722,14 +795,16 @@ The performance table.
 \end{Shaded}
 
 \begin{verbatim}
-##   equal_workplac       good_stand  success_perform         autonomi 
-##           0.0499           0.0463           0.0408           0.0399 
-##     take_account    determin_base    employ_person  requir_accommod 
-##           0.0398           0.0370           0.0369           0.0367 
-##            reloc       engin_join            manag      disabl_need 
-##           0.0348           0.0344           0.0342           0.0338 
-##            coupl     job_categori categori_protect 
-##           0.0330           0.0313           0.0307
+##           job_schedul                    cv           pleas_reach 
+##                0.0496                0.0448                0.0444 
+##          account_plan            good_stand              autonomi 
+##                0.0435                0.0421                0.0379 
+##                 coupl                 manag transpar_nondiscrimin 
+##                0.0373                0.0370                0.0370 
+##         determin_base        qualif_graduat              f_disabl 
+##                0.0353                0.0350                0.0344 
+##         assum_respons             visionari        continu_growth 
+##                0.0329                0.0328                0.0325
 \end{verbatim}
 
 \begin{Shaded}
@@ -750,12 +825,12 @@ The performance table.
 \end{Shaded}
 
 \begin{verbatim}
-##            alli         diploma     high_school     long_period           start 
-##         -0.0817         -0.0762         -0.0549         -0.0522         -0.0492 
-##          assist     resum_cover microsoft_offic      terminolog  varieti_factor 
-##         -0.0477         -0.0438         -0.0387         -0.0380         -0.0378 
-##              id     load_unload          deserv    ancestri_sex highest_qualiti 
-##         -0.0367         -0.0364         -0.0345         -0.0344         -0.0344
+##     alli_health         diploma             est    employ_minor           gross 
+##         -0.2054         -0.0791         -0.0663         -0.0542         -0.0531 
+##     high_school      hs_diploma      may_differ          assist           start 
+##         -0.0513         -0.0477         -0.0461         -0.0422         -0.0413 
+##     load_unload microsoft_offic     long_period       work_even     valu_integr 
+##         -0.0405         -0.0401         -0.0391         -0.0379         -0.0375
 \end{verbatim}
 
 Now again to see sparsity vs.~prediction trade-off using
@@ -788,12 +863,12 @@ s=``lambda.1se'' (1-standard-error rule)
 
 \begin{verbatim}
 ##                  MSPE OOS_R2 NonZero_Text
-## Lasso_min      0.1006 0.6582         2314
-## Lasso_1se      0.1016 0.6547         1584
-## ElasticNet_min 0.1006 0.6582         2319
-## ElasticNet_1se 0.1013 0.6559         1705
-## AdaptLasso_min 0.1031 0.6498         1993
-## AdaptLasso_1se 0.1032 0.6492         1545
+## Lasso_min      0.0976 0.6683         2660
+## Lasso_1se      0.0983 0.6660         1999
+## ElasticNet_min 0.0976 0.6683         2846
+## ElasticNet_1se 0.0983 0.6660         2005
+## AdaptLasso_min 0.1011 0.6566         2572
+## AdaptLasso_1se 0.1009 0.6573         2086
 \end{verbatim}
 
 \section{Looking at Target Skills}\label{looking-at-target-skills}
@@ -823,7 +898,7 @@ s=``lambda.1se'' (1-standard-error rule)
 \CommentTok{\# 1. Check which target skills exist in your stemmed DTM}
 \NormalTok{candidates }\OtherTok{\textless{}{-}} \FunctionTok{c}\NormalTok{(}\StringTok{"python"}\NormalTok{, }\StringTok{"sql"}\NormalTok{, }\StringTok{"excel"}\NormalTok{, }\StringTok{"cloud"}\NormalTok{, }\StringTok{"aws"}\NormalTok{, }\StringTok{"ai"}\NormalTok{, }\StringTok{"machin\_learn"}\NormalTok{,}
                 \StringTok{"manag"}\NormalTok{, }\StringTok{"leadership"}\NormalTok{, }\StringTok{"communic"}\NormalTok{, }\StringTok{"sale"}\NormalTok{, }\StringTok{"nurs"}\NormalTok{, }\StringTok{"account"}\NormalTok{)}
-\NormalTok{target\_skills }\OtherTok{\textless{}{-}} \FunctionTok{intersect}\NormalTok{(candidates, }\FunctionTok{colnames}\NormalTok{(X\_text))}
+\NormalTok{target\_skills }\OtherTok{\textless{}{-}} \FunctionTok{intersect}\NormalTok{(candidates, }\FunctionTok{colnames}\NormalTok{(X\_text\_bin))}
 \FunctionTok{print}\NormalTok{(target\_skills)}
 \end{Highlighting}
 \end{Shaded}
@@ -837,23 +912,28 @@ s=``lambda.1se'' (1-standard-error rule)
 \begin{Shaded}
 \begin{Highlighting}[]
 \CommentTok{\# 2. For computational speed in desla, keep controls + top 500 text features (plus targets)}
-\NormalTok{top\_terms }\OtherTok{\textless{}{-}} \FunctionTok{names}\NormalTok{(}\FunctionTok{sort}\NormalTok{(}\FunctionTok{colSums}\NormalTok{(X\_text }\SpecialCharTok{\textgreater{}} \DecValTok{0}\NormalTok{), }\AttributeTok{decreasing =} \ConstantTok{TRUE}\NormalTok{))[}\DecValTok{1}\SpecialCharTok{:}\DecValTok{500}\NormalTok{]}
+\NormalTok{top\_terms }\OtherTok{\textless{}{-}} \FunctionTok{names}\NormalTok{(}\FunctionTok{sort}\NormalTok{(}\FunctionTok{colSums}\NormalTok{(X\_text\_bin }\SpecialCharTok{\textgreater{}} \DecValTok{0}\NormalTok{), }\AttributeTok{decreasing =} \ConstantTok{TRUE}\NormalTok{))[}\DecValTok{1}\SpecialCharTok{:}\DecValTok{500}\NormalTok{]}
 \NormalTok{keep\_text }\OtherTok{\textless{}{-}} \FunctionTok{union}\NormalTok{(top\_terms, target\_skills)}
+\NormalTok{binary }\OtherTok{\textless{}{-}} \ConstantTok{TRUE}
 
 \ControlFlowTok{if}\NormalTok{ (binary }\SpecialCharTok{==} \ConstantTok{FALSE}\NormalTok{) \{}
 \NormalTok{  X\_inf }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(}\FunctionTok{as.matrix}\NormalTok{(X\_ctrl), }\FunctionTok{as.matrix}\NormalTok{(X\_text[, keep\_text]))}
 \NormalTok{\} }\ControlFlowTok{else}\NormalTok{ \{}
-\NormalTok{  X\_inf\_bin  }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(}\FunctionTok{as.matrix}\NormalTok{(X\_ctrl), }\FunctionTok{as.matrix}\NormalTok{(X\_text\_bin[, keep\_text]))}
+\NormalTok{  X\_inf  }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(}\FunctionTok{as.matrix}\NormalTok{(X\_ctrl), }\FunctionTok{as.matrix}\NormalTok{(X\_text\_bin[, keep\_text]))}
 \NormalTok{\}}
 
 \NormalTok{H\_idx }\OtherTok{\textless{}{-}} \FunctionTok{which}\NormalTok{(}\FunctionTok{colnames}\NormalTok{(X\_inf) }\SpecialCharTok{\%in\%}\NormalTok{ target\_skills)}
 \end{Highlighting}
 \end{Shaded}
 
+\section{PDS}\label{pds}
+
+Post-Double Selection Inference technique.
+
 \begin{Shaded}
 \begin{Highlighting}[]
 \CommentTok{\# Runs valid high{-}dimensional inference on the columns in H\_idx}
-\NormalTok{ds\_fit }\OtherTok{\textless{}{-}} \FunctionTok{rlassoEffects}\NormalTok{(}\AttributeTok{x =}\NormalTok{ X\_inf, }\AttributeTok{y =}\NormalTok{ y, }\AttributeTok{index =}\NormalTok{ H\_idx)}
+\NormalTok{ds\_fit }\OtherTok{\textless{}{-}} \FunctionTok{rlassoEffects}\NormalTok{(}\AttributeTok{x =}\NormalTok{ X\_inf, }\AttributeTok{y =}\NormalTok{ y, }\AttributeTok{index =}\NormalTok{ H\_idx, }\AttributeTok{method =} \StringTok{"double selection"}\NormalTok{)}
 \FunctionTok{summary}\NormalTok{(ds\_fit)}
 \end{Highlighting}
 \end{Shaded}
@@ -861,18 +941,18 @@ s=``lambda.1se'' (1-standard-error rule)
 \begin{verbatim}
 ## [1] "Estimates and significance testing of the effect of target variables"
 ##              Estimate. Std. Error t value Pr(>|t|)    
-## manag         0.041619   0.005230   7.958 1.74e-15 ***
-## communic     -0.003631   0.008409  -0.432 0.665906    
-## excel        -0.023952   0.006665  -3.593 0.000326 ***
-## account      -0.001267   0.002149  -0.590 0.555455    
-## leadership    0.023561   0.004289   5.493 3.95e-08 ***
-## sale         -0.002195   0.001385  -1.585 0.112985    
-## python        0.043075   0.005151   8.362  < 2e-16 ***
-## sql           0.008480   0.003419   2.480 0.013122 *  
-## cloud         0.008885   0.001884   4.716 2.40e-06 ***
-## ai            0.007601   0.001855   4.098 4.17e-05 ***
-## machin_learn  0.019550   0.003425   5.708 1.14e-08 ***
-## nurs          0.006214   0.001273   4.882 1.05e-06 ***
+## manag         0.037388   0.005105   7.324 2.41e-13 ***
+## communic     -0.022465   0.004939  -4.549 5.40e-06 ***
+## excel        -0.006295   0.004370  -1.440   0.1497    
+## account       0.009421   0.004503   2.092   0.0364 *  
+## leadership    0.041493   0.005041   8.232  < 2e-16 ***
+## sale         -0.030137   0.005519  -5.460 4.75e-08 ***
+## python        0.068263   0.010815   6.312 2.76e-10 ***
+## sql           0.015895   0.009521   1.669   0.0950 .  
+## cloud         0.073782   0.008868   8.320  < 2e-16 ***
+## ai            0.065905   0.013532   4.870 1.11e-06 ***
+## machin_learn  0.118193   0.016273   7.263 3.78e-13 ***
+## nurs          0.004559   0.012186   0.374   0.7083    
 ## ---
 ## Signif. codes:  0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1
 \end{verbatim}
@@ -884,19 +964,19 @@ s=``lambda.1se'' (1-standard-error rule)
 \end{Shaded}
 
 \begin{verbatim}
-##                     2.5 %        97.5 %
-## manag         0.031369361  0.0518688129
-## communic     -0.020111138  0.0128499320
-## excel        -0.037016112 -0.0108878793
-## account      -0.005480199  0.0029455283
-## leadership    0.015153902  0.0319674583
-## sale         -0.004909572  0.0005194271
-## python        0.032978478  0.0531716400
-## sql           0.001779485  0.0151813116
-## cloud         0.005192334  0.0125772210
-## ai            0.003965479  0.0112370402
-## machin_learn  0.012836876  0.0262624240
-## nurs          0.003719011  0.0087082077
+##                      2.5 %       97.5 %
+## manag         0.0273823543  0.047393811
+## communic     -0.0321449208 -0.012785341
+## excel        -0.0148609873  0.002270281
+## account       0.0005946149  0.018246711
+## leadership    0.0316135963  0.051372544
+## sale         -0.0409544091 -0.019319775
+## python        0.0470655220  0.089459962
+## sql          -0.0027660721  0.034556171
+## cloud         0.0564010793  0.091163870
+## ai            0.0393825469  0.092428314
+## machin_learn  0.0862986206  0.150086859
+## nurs         -0.0193252139  0.028442912
 \end{verbatim}
 
 If X\_inf is TF-IDF: A coefficient of 0.0418 for python means a 1-unit
@@ -1002,7 +1082,7 @@ it is TF-IDF.
 ## `height` was translated to `width`.
 \end{verbatim}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-12-1.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-14-1.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -1045,18 +1125,18 @@ it is TF-IDF.
 
 \begin{verbatim}
 ##               Estimate     p_raw    p_bonf    p_holm sig_bonf sig_holm
-## python        0.043075 6.177e-17 7.412e-16 7.412e-16     TRUE     TRUE
-## manag         0.041619 1.742e-15 2.091e-14 1.916e-14     TRUE     TRUE
-## machin_learn  0.019550 1.143e-08 1.372e-07 1.143e-07     TRUE     TRUE
-## leadership    0.023561 3.953e-08 4.743e-07 3.557e-07     TRUE     TRUE
-## nurs          0.006214 1.051e-06 1.261e-05 8.404e-06     TRUE     TRUE
-## cloud         0.008885 2.404e-06 2.885e-05 1.683e-05     TRUE     TRUE
-## ai            0.007601 4.173e-05 5.008e-04 2.504e-04     TRUE     TRUE
-## excel        -0.023952 3.263e-04 3.916e-03 1.632e-03     TRUE     TRUE
-## sql           0.008480 1.312e-02 1.575e-01 5.249e-02    FALSE    FALSE
-## sale         -0.002195 1.130e-01 1.000e+00 3.390e-01    FALSE    FALSE
-## account      -0.001267 5.555e-01 1.000e+00 1.000e+00    FALSE    FALSE
-## communic     -0.003631 6.659e-01 1.000e+00 1.000e+00    FALSE    FALSE
+## cloud         0.073782 8.806e-17 1.057e-15 1.057e-15     TRUE     TRUE
+## leadership    0.041493 1.846e-16 2.215e-15 2.030e-15     TRUE     TRUE
+## manag         0.037388 2.412e-13 2.894e-12 2.412e-12     TRUE     TRUE
+## machin_learn  0.118193 3.780e-13 4.536e-12 3.402e-12     TRUE     TRUE
+## python        0.068263 2.758e-10 3.310e-09 2.207e-09     TRUE     TRUE
+## sale         -0.030137 4.749e-08 5.699e-07 3.324e-07     TRUE     TRUE
+## ai            0.065905 1.115e-06 1.338e-05 6.688e-06     TRUE     TRUE
+## communic     -0.022465 5.397e-06 6.476e-05 2.698e-05     TRUE     TRUE
+## account       0.009421 3.644e-02 4.373e-01 1.458e-01    FALSE    FALSE
+## sql           0.015895 9.503e-02 1.000e+00 2.851e-01    FALSE    FALSE
+## excel        -0.006295 1.497e-01 1.000e+00 2.995e-01    FALSE    FALSE
+## nurs          0.004559 7.083e-01 1.000e+00 7.083e-01    FALSE    FALSE
 \end{verbatim}
 
 \begin{Shaded}
@@ -1070,19 +1150,240 @@ it is TF-IDF.
 
 \begin{verbatim}
 ##                2.5 %  97.5 %
-## manag         0.0273  0.0559
-## communic     -0.0267  0.0195
-## excel        -0.0425 -0.0054
-## account      -0.0066  0.0041
-## leadership    0.0114  0.0358
-## sale         -0.0063  0.0019
-## python        0.0231  0.0631
-## sql          -0.0082  0.0252
-## cloud         0.0021  0.0157
-## ai            0.0007  0.0145
-## machin_learn  0.0079  0.0312
-## nurs          0.0021  0.0103
+## manag         0.0227  0.0521
+## communic     -0.0367 -0.0083
+## excel        -0.0189  0.0063
+## account      -0.0035  0.0224
+## leadership    0.0270  0.0560
+## sale         -0.0460 -0.0143
+## python        0.0372  0.0994
+## sql          -0.0115  0.0433
+## cloud         0.0483  0.0993
+## ai            0.0270  0.1048
+## machin_learn  0.0714  0.1650
+## nurs         -0.0305  0.0396
 \end{verbatim}
+
+\section{DSL}\label{dsl}
+
+Do Desparsified Lasso Inference technique.
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\FunctionTok{library}\NormalTok{(desla)}
+
+\CommentTok{\# {-}{-}{-} Desparsified Lasso (DSL) Robustness Check \& Comparison with PDS {-}{-}{-}}
+\CommentTok{\# Fits DSL only for the 12 target skills in H\_idx (feasible; \textasciitilde{}1{-}3 min)}
+\CommentTok{\# Note: Use a subset or run once and saveRDS() since N = 33,789 takes \textasciitilde{}1{-}3 minutes}
+\ControlFlowTok{if}\NormalTok{ (}\SpecialCharTok{!}\FunctionTok{file.exists}\NormalTok{(}\StringTok{"dsl\_fit.rds"}\NormalTok{)) \{}
+  \FunctionTok{set.seed}\NormalTok{(}\DecValTok{42}\NormalTok{)}
+\NormalTok{  sub\_idx }\OtherTok{\textless{}{-}} \FunctionTok{sample}\NormalTok{(}\FunctionTok{seq\_len}\NormalTok{(}\FunctionTok{nrow}\NormalTok{(X\_inf)), }\DecValTok{5000}\NormalTok{)}
+
+\NormalTok{  X\_sub }\OtherTok{\textless{}{-}}\NormalTok{ X\_inf[sub\_idx, ]}
+\NormalTok{  y\_sub }\OtherTok{\textless{}{-}}\NormalTok{ y[sub\_idx]}
+
+  \CommentTok{\# Drop constant columns in the subsample}
+\NormalTok{  non\_const }\OtherTok{\textless{}{-}} \FunctionTok{apply}\NormalTok{(X\_sub, }\DecValTok{2}\NormalTok{, }\ControlFlowTok{function}\NormalTok{(col) }\FunctionTok{var}\NormalTok{(col) }\SpecialCharTok{\textgreater{}} \DecValTok{0}\NormalTok{)}
+\NormalTok{  X\_sub     }\OtherTok{\textless{}{-}}\NormalTok{ X\_sub[, non\_const, drop }\OtherTok{=} \ConstantTok{FALSE}\NormalTok{]}
+
+  \CommentTok{\# Recompute H\_sub and capture the exact skill names in column order}
+\NormalTok{  H\_sub      }\OtherTok{\textless{}{-}} \FunctionTok{which}\NormalTok{(}\FunctionTok{colnames}\NormalTok{(X\_sub) }\SpecialCharTok{\%in\%}\NormalTok{ target\_skills)}
+\NormalTok{  dsl\_skills }\OtherTok{\textless{}{-}} \FunctionTok{colnames}\NormalTok{(X\_sub)[H\_sub]}
+
+\NormalTok{  dsl\_fit }\OtherTok{\textless{}{-}} \FunctionTok{desla}\NormalTok{(}
+    \AttributeTok{X        =}\NormalTok{ X\_sub,}
+    \AttributeTok{y        =}\NormalTok{ y\_sub,}
+    \AttributeTok{H        =}\NormalTok{ H\_sub,}
+    \AttributeTok{alphas   =} \FloatTok{0.05}\NormalTok{,}
+    \AttributeTok{parallel =} \ConstantTok{TRUE}\NormalTok{,}
+    \AttributeTok{threads  =} \DecValTok{4}
+\NormalTok{  )}
+
+  \CommentTok{\# Sanity check before saving}
+  \FunctionTok{stopifnot}\NormalTok{(}\FunctionTok{length}\NormalTok{(dsl\_skills) }\SpecialCharTok{==} \FunctionTok{length}\NormalTok{(dsl\_fit}\SpecialCharTok{$}\NormalTok{bhat))}
+
+  \CommentTok{\# Save BOTH the fit and its exact skill labels together}
+  \FunctionTok{saveRDS}\NormalTok{(}\FunctionTok{list}\NormalTok{(}\AttributeTok{fit =}\NormalTok{ dsl\_fit, }\AttributeTok{skills =}\NormalTok{ dsl\_skills), }\StringTok{"dsl\_fit.rds"}\NormalTok{)}
+\NormalTok{\} }\ControlFlowTok{else}\NormalTok{ \{}
+\NormalTok{  dsl\_cache  }\OtherTok{\textless{}{-}} \FunctionTok{readRDS}\NormalTok{(}\StringTok{"dsl\_fit.rds"}\NormalTok{)}
+\NormalTok{  dsl\_fit    }\OtherTok{\textless{}{-}}\NormalTok{ dsl\_cache}\SpecialCharTok{$}\NormalTok{fit}
+\NormalTok{  dsl\_skills }\OtherTok{\textless{}{-}}\NormalTok{ dsl\_cache}\SpecialCharTok{$}\NormalTok{skills}
+\NormalTok{\}}
+\end{Highlighting}
+\end{Shaded}
+
+Compare DSL and PDS.
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# 1. Extract DSL estimates, SEs, z{-}stats, and FWER{-}adjusted p{-}values}
+\NormalTok{dsl\_est   }\OtherTok{\textless{}{-}} \FunctionTok{as.numeric}\NormalTok{(dsl\_fit}\SpecialCharTok{$}\NormalTok{bhat)}
+\NormalTok{dsl\_se    }\OtherTok{\textless{}{-}} \FunctionTok{as.numeric}\NormalTok{(dsl\_fit}\SpecialCharTok{$}\NormalTok{standard\_errors)}
+\NormalTok{dsl\_p\_raw }\OtherTok{\textless{}{-}} \DecValTok{2} \SpecialCharTok{*}\NormalTok{ (}\DecValTok{1} \SpecialCharTok{{-}} \FunctionTok{pnorm}\NormalTok{(}\FunctionTok{abs}\NormalTok{(dsl\_est }\SpecialCharTok{/}\NormalTok{ dsl\_se)))}
+
+\NormalTok{dsl\_df }\OtherTok{\textless{}{-}} \FunctionTok{data.frame}\NormalTok{(}
+  \AttributeTok{raw\_skill   =}\NormalTok{ dsl\_skills,}
+  \AttributeTok{DSL\_Est     =}\NormalTok{ dsl\_est,}
+  \AttributeTok{DSL\_SE      =}\NormalTok{ dsl\_se,}
+  \AttributeTok{DSL\_CI\_Low  =} \FunctionTok{as.numeric}\NormalTok{(dsl\_fit}\SpecialCharTok{$}\NormalTok{intervals[, }\DecValTok{1}\NormalTok{]),}
+  \AttributeTok{DSL\_CI\_High =} \FunctionTok{as.numeric}\NormalTok{(dsl\_fit}\SpecialCharTok{$}\NormalTok{intervals[, }\DecValTok{3}\NormalTok{]),}
+  \AttributeTok{DSL\_p\_raw   =}\NormalTok{ dsl\_p\_raw,}
+  \AttributeTok{DSL\_p\_bonf  =} \FunctionTok{p.adjust}\NormalTok{(dsl\_p\_raw, }\AttributeTok{method =} \StringTok{"bonferroni"}\NormalTok{),}
+  \AttributeTok{DSL\_p\_holm  =} \FunctionTok{p.adjust}\NormalTok{(dsl\_p\_raw, }\AttributeTok{method =} \StringTok{"holm"}\NormalTok{),}
+  \AttributeTok{stringsAsFactors =} \ConstantTok{FALSE}
+\NormalTok{)}
+
+\FunctionTok{print}\NormalTok{(dsl\_df, }\AttributeTok{digits =} \DecValTok{4}\NormalTok{, }\AttributeTok{row.names =} \ConstantTok{FALSE}\NormalTok{)}
+\end{Highlighting}
+\end{Shaded}
+
+\begin{verbatim}
+##     raw_skill   DSL_Est  DSL_SE DSL_CI_Low DSL_CI_High DSL_p_raw DSL_p_bonf
+##         manag  0.066490 0.01236    0.04226    0.090719 7.505e-08  9.006e-07
+##      communic -0.038301 0.01213   -0.06207   -0.014536 1.584e-03  1.901e-02
+##         excel -0.014336 0.01089   -0.03567    0.007002 1.879e-01  1.000e+00
+##       account  0.011321 0.01098   -0.01019    0.032834 3.024e-01  1.000e+00
+##    leadership  0.046810 0.01199    0.02330    0.070317 9.504e-05  1.140e-03
+##          sale -0.043365 0.01285   -0.06855   -0.018183 7.378e-04  8.853e-03
+##        python  0.144787 0.02679    0.09228    0.197292 6.493e-08  7.791e-07
+##           sql  0.007453 0.02166   -0.03500    0.049909 7.308e-01  1.000e+00
+##         cloud  0.119014 0.02147    0.07693    0.161095 2.972e-08  3.566e-07
+##            ai  0.050313 0.03299   -0.01435    0.114979 1.273e-01  1.000e+00
+##  machin_learn  0.198338 0.04774    0.10478    0.291897 3.253e-05  3.904e-04
+##          nurs  0.014720 0.02793   -0.04003    0.069467 5.982e-01  1.000e+00
+##  DSL_p_holm
+##   7.505e-07
+##   9.506e-03
+##   7.517e-01
+##   9.071e-01
+##   7.603e-04
+##   5.164e-03
+##   7.142e-07
+##   1.000e+00
+##   3.566e-07
+##   6.364e-01
+##   2.928e-04
+##   1.000e+00
+\end{verbatim}
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# Joint Wald test (H0: all target skill coefficients = 0)}
+\NormalTok{wald\_res }\OtherTok{\textless{}{-}}\NormalTok{ dsl\_fit}\SpecialCharTok{$}\NormalTok{wald\_test}\SpecialCharTok{$}\NormalTok{joint\_test}
+\FunctionTok{cat}\NormalTok{(}\FunctionTok{sprintf}\NormalTok{(}\StringTok{"}\SpecialCharTok{\textbackslash{}n}\StringTok{Joint Wald Test (H0: beta\_H = 0): chi2(\%d) = \%.2f, p{-}value = \%.3e}\SpecialCharTok{\textbackslash{}n}\StringTok{"}\NormalTok{,}
+            \FunctionTok{length}\NormalTok{(dsl\_skills), wald\_res[}\StringTok{"test\_stat"}\NormalTok{], wald\_res[}\StringTok{"p\_value"}\NormalTok{]))}
+\end{Highlighting}
+\end{Shaded}
+
+\begin{verbatim}
+## 
+## Joint Wald Test (H0: beta_H = 0): chi2(12) = 167.52, p-value = 1.537e-29
+\end{verbatim}
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# 2. Extract PDS results from ds\_fit and merge side{-}by{-}side}
+\NormalTok{pds\_sum }\OtherTok{\textless{}{-}} \FunctionTok{as.data.frame}\NormalTok{(}\FunctionTok{summary}\NormalTok{(ds\_fit)}\SpecialCharTok{$}\NormalTok{coefficients)}
+\NormalTok{pds\_ci  }\OtherTok{\textless{}{-}} \FunctionTok{confint}\NormalTok{(ds\_fit)}
+
+\NormalTok{pds\_df }\OtherTok{\textless{}{-}} \FunctionTok{data.frame}\NormalTok{(}
+  \AttributeTok{raw\_skill    =} \FunctionTok{rownames}\NormalTok{(pds\_sum),}
+  \AttributeTok{PDS\_Est      =}\NormalTok{ pds\_sum[, }\StringTok{"Estimate."}\NormalTok{],}
+  \AttributeTok{PDS\_SE       =}\NormalTok{ pds\_sum[, }\StringTok{"Std. Error"}\NormalTok{],}
+  \AttributeTok{PDS\_CI\_Low   =}\NormalTok{ pds\_ci[, }\DecValTok{1}\NormalTok{],}
+  \AttributeTok{PDS\_CI\_High  =}\NormalTok{ pds\_ci[, }\DecValTok{2}\NormalTok{],}
+  \AttributeTok{PDS\_p\_bonf   =} \FunctionTok{p.adjust}\NormalTok{(pds\_sum[, }\StringTok{"Pr(\textgreater{}|t|)"}\NormalTok{], }\AttributeTok{method =} \StringTok{"bonferroni"}\NormalTok{),}
+  \AttributeTok{PDS\_p\_holm   =} \FunctionTok{p.adjust}\NormalTok{(pds\_sum[, }\StringTok{"Pr(\textgreater{}|t|)"}\NormalTok{], }\AttributeTok{method =} \StringTok{"holm"}\NormalTok{),}
+  \AttributeTok{stringsAsFactors =} \ConstantTok{FALSE}
+\NormalTok{)}
+
+\NormalTok{comp\_inf }\OtherTok{\textless{}{-}} \FunctionTok{merge}\NormalTok{(pds\_df, dsl\_df, }\AttributeTok{by =} \StringTok{"raw\_skill"}\NormalTok{) }\SpecialCharTok{\%\textgreater{}\%}
+  \FunctionTok{mutate}\NormalTok{(}
+    \AttributeTok{Skill       =} \FunctionTok{ifelse}\NormalTok{(raw\_skill }\SpecialCharTok{\%in\%} \FunctionTok{names}\NormalTok{(label\_map), label\_map[raw\_skill], raw\_skill),}
+    \AttributeTok{Est\_Diff    =}\NormalTok{ PDS\_Est }\SpecialCharTok{{-}}\NormalTok{ DSL\_Est,}
+    \AttributeTok{SE\_Ratio    =}\NormalTok{ DSL\_SE }\SpecialCharTok{/}\NormalTok{ PDS\_SE,}
+    \AttributeTok{Both\_Sig\_Bonf =}\NormalTok{ (PDS\_p\_bonf }\SpecialCharTok{\textless{}} \FloatTok{0.05}\NormalTok{) }\SpecialCharTok{\&}\NormalTok{ (DSL\_p\_bonf }\SpecialCharTok{\textless{}} \FloatTok{0.05}\NormalTok{)}
+\NormalTok{  ) }\SpecialCharTok{\%\textgreater{}\%}
+  \FunctionTok{arrange}\NormalTok{(}\FunctionTok{desc}\NormalTok{(PDS\_Est))}
+
+\CommentTok{\#print(dsl\_df, digits = 4)}
+
+\CommentTok{\# Print compact comparison table}
+\FunctionTok{print}\NormalTok{(}
+\NormalTok{  comp\_inf[, }\FunctionTok{c}\NormalTok{(}\StringTok{"Skill"}\NormalTok{, }\StringTok{"PDS\_Est"}\NormalTok{, }\StringTok{"PDS\_SE"}\NormalTok{, }\StringTok{"DSL\_Est"}\NormalTok{, }\StringTok{"DSL\_SE"}\NormalTok{, }\StringTok{"SE\_Ratio"}\NormalTok{, }\StringTok{"Both\_Sig\_Bonf"}\NormalTok{)],}
+  \AttributeTok{digits =} \DecValTok{4}\NormalTok{, }\AttributeTok{row.names =} \ConstantTok{FALSE}
+\NormalTok{)}
+\end{Highlighting}
+\end{Shaded}
+
+\begin{verbatim}
+##                 Skill   PDS_Est   PDS_SE   DSL_Est  DSL_SE SE_Ratio
+##      Machine Learning  0.118193 0.016273  0.198338 0.04774    2.933
+##                 Cloud  0.073782 0.008868  0.119014 0.02147    2.421
+##                Python  0.068263 0.010815  0.144787 0.02679    2.477
+##                    AI  0.065905 0.013532  0.050313 0.03299    2.438
+##            Leadership  0.041493 0.005041  0.046810 0.01199    2.379
+##            Management  0.037388 0.005105  0.066490 0.01236    2.421
+##                   SQL  0.015895 0.009521  0.007453 0.02166    2.275
+##  Accounting / Account  0.009421 0.004503  0.011321 0.01098    2.438
+##               Nursing  0.004559 0.012186  0.014720 0.02793    2.292
+##                 Excel -0.006295 0.004370 -0.014336 0.01089    2.491
+##         Communication -0.022465 0.004939 -0.038301 0.01213    2.455
+##                 Sales -0.030137 0.005519 -0.043365 0.01285    2.328
+##  Both_Sig_Bonf
+##           TRUE
+##           TRUE
+##           TRUE
+##          FALSE
+##           TRUE
+##           TRUE
+##          FALSE
+##          FALSE
+##          FALSE
+##          FALSE
+##           TRUE
+##           TRUE
+\end{verbatim}
+
+Visualise this difference.
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\CommentTok{\# 3. Side{-}by{-}side 95\% CI plot (PDS vs. DSL)}
+\NormalTok{plot\_comp }\OtherTok{\textless{}{-}} \FunctionTok{rbind}\NormalTok{(}
+  \FunctionTok{data.frame}\NormalTok{(}\AttributeTok{Skill =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{Skill, }\AttributeTok{Method =} \StringTok{"Post{-}Double{-}Selection (PDS)"}\NormalTok{,}
+             \AttributeTok{Est =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{PDS\_Est, }\AttributeTok{Low =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{PDS\_CI\_Low, }\AttributeTok{High =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{PDS\_CI\_High),}
+  \FunctionTok{data.frame}\NormalTok{(}\AttributeTok{Skill =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{Skill, }\AttributeTok{Method =} \StringTok{"Desparsified Lasso (DSL)"}\NormalTok{,}
+             \AttributeTok{Est =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{DSL\_Est, }\AttributeTok{Low =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{DSL\_CI\_Low, }\AttributeTok{High =}\NormalTok{ comp\_inf}\SpecialCharTok{$}\NormalTok{DSL\_CI\_High)}
+\NormalTok{)}
+
+\NormalTok{p\_pds\_dsl }\OtherTok{\textless{}{-}} \FunctionTok{ggplot}\NormalTok{(plot\_comp, }\FunctionTok{aes}\NormalTok{(}\AttributeTok{x =}\NormalTok{ Est, }\AttributeTok{y =} \FunctionTok{reorder}\NormalTok{(Skill, Est), }\AttributeTok{color =}\NormalTok{ Method)) }\SpecialCharTok{+}
+  \FunctionTok{geom\_vline}\NormalTok{(}\AttributeTok{xintercept =} \DecValTok{0}\NormalTok{, }\AttributeTok{linetype =} \StringTok{"dashed"}\NormalTok{, }\AttributeTok{color =} \StringTok{"grey40"}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{geom\_errorbar}\NormalTok{(}\FunctionTok{aes}\NormalTok{(}\AttributeTok{xmin =}\NormalTok{ Low, }\AttributeTok{xmax =}\NormalTok{ High), }\AttributeTok{orientation =} \StringTok{"y"}\NormalTok{,}
+                \AttributeTok{width =} \FloatTok{0.25}\NormalTok{, }\AttributeTok{linewidth =} \FloatTok{0.7}\NormalTok{, }\AttributeTok{position =} \FunctionTok{position\_dodge}\NormalTok{(}\AttributeTok{width =} \FloatTok{0.5}\NormalTok{)) }\SpecialCharTok{+}
+  \FunctionTok{geom\_point}\NormalTok{(}\AttributeTok{size =} \FloatTok{2.4}\NormalTok{, }\AttributeTok{position =} \FunctionTok{position\_dodge}\NormalTok{(}\AttributeTok{width =} \FloatTok{0.5}\NormalTok{)) }\SpecialCharTok{+}
+  \FunctionTok{scale\_color\_manual}\NormalTok{(}\AttributeTok{values =} \FunctionTok{c}\NormalTok{(}\StringTok{"Post{-}Double{-}Selection (PDS)"} \OtherTok{=} \StringTok{"\#1B4F72"}\NormalTok{,}
+                                \StringTok{"Desparsified Lasso (DSL)"}    \OtherTok{=} \StringTok{"\#C0392B"}\NormalTok{)) }\SpecialCharTok{+}
+  \FunctionTok{labs}\NormalTok{(}
+    \AttributeTok{title    =} \StringTok{"Inference Robustness Check: PDS vs. Desparsified Lasso"}\NormalTok{,}
+    \AttributeTok{subtitle =} \StringTok{"95\% Pointwise Confidence Intervals across 12 Target Labor{-}Market Skills"}\NormalTok{,}
+    \AttributeTok{x        =} \StringTok{"Estimated Effect on Log Annual Wage (per 1{-}unit TF{-}IDF)"}\NormalTok{,}
+    \AttributeTok{y        =} \ConstantTok{NULL}\NormalTok{, }\AttributeTok{color =} \ConstantTok{NULL}
+\NormalTok{  ) }\SpecialCharTok{+}
+  \FunctionTok{theme\_minimal}\NormalTok{(}\AttributeTok{base\_size =} \DecValTok{11}\NormalTok{) }\SpecialCharTok{+}
+  \FunctionTok{theme}\NormalTok{(}\AttributeTok{legend.position =} \StringTok{"bottom"}\NormalTok{, }\AttributeTok{plot.title =} \FunctionTok{element\_text}\NormalTok{(}\AttributeTok{face =} \StringTok{"bold"}\NormalTok{))}
+
+\FunctionTok{print}\NormalTok{(p\_pds\_dsl)}
+\end{Highlighting}
+\end{Shaded}
+
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-19-1.pdf}}
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\FunctionTok{ggsave}\NormalTok{(}\StringTok{"pds\_vs\_dsl\_comparison.png"}\NormalTok{, }\AttributeTok{plot =}\NormalTok{ p\_pds\_dsl, }\AttributeTok{width =} \DecValTok{8}\NormalTok{, }\AttributeTok{height =} \FloatTok{5.5}\NormalTok{, }\AttributeTok{dpi =} \DecValTok{300}\NormalTok{)}
+\end{Highlighting}
+\end{Shaded}
 
 \section{Tree-Guided Aggregation}\label{tree-guided-aggregation}
 
@@ -1222,8 +1523,8 @@ Try Tree-Guided Aggregation with glmnet instead of rare
 
 \begin{verbatim}
 ##             used   (Mb) gc trigger   (Mb)  max used   (Mb)
-## Ncells   6004320  320.7    8698445  464.6   8698445  464.6
-## Vcells 187783246 1432.7  493206220 3762.9 493206220 3762.9
+## Ncells   5205443  278.1    8535440  455.9   8535440  455.9
+## Vcells 224318306 1711.5  541760864 4133.4 541760837 4133.4
 \end{verbatim}
 
 \begin{Shaded}
@@ -1247,7 +1548,7 @@ Try Tree-Guided Aggregation with glmnet instead of rare
 
 \begin{verbatim}
 ##   MSPE OOS_R2 
-## 0.1006 0.6582
+## 0.0976 0.6684
 \end{verbatim}
 
 Inspect.
@@ -1264,7 +1565,7 @@ Inspect.
 \end{Shaded}
 
 \begin{verbatim}
-## Active fused branches (at lambda.1se): 387
+## Active fused branches (at lambda.1se): 421
 \end{verbatim}
 
 \begin{Shaded}
@@ -1279,16 +1580,16 @@ Inspect.
 \end{Shaded}
 
 \begin{verbatim}
-## Gamma = -0.0222 | Words (2): specialist, entry-level
-## Gamma = +0.0211 | Words (2): track_record, proven_track
-## Gamma = +0.0183 | Words (2): attorney, litig
-## Gamma = +0.0179 | Words (2): reloc, reloc_assist
-## Gamma = +0.0177 | Words (2): script, python
-## Gamma = +0.0154 | Words (2): lead, lead_team
-## Gamma = +0.0151 | Words (2): manag_job, manag_join
-## Gamma = +0.0150 | Words (2): manag_experi, experi_manag
-## Gamma = +0.0148 | Words (3): state-of-the-art, cutting-edg, revolution
-## Gamma = +0.0144 | Words (2): program_offer, reward_program
+## Gamma = -0.0346 | Words (3): high_school, diploma, school_diploma
+## Gamma = -0.0215 | Words (4): gross, est, alli, alli_health
+## Gamma = +0.0191 | Words (2): york_ny, locat_new
+## Gamma = +0.0187 | Words (2): reloc, reloc_assist
+## Gamma = +0.0185 | Words (2): track_record, proven_track
+## Gamma = +0.0177 | Words (4): attorney, litig, firm, law_firm
+## Gamma = +0.0168 | Words (4): leadership_skill, strong_leadership, overse, respons_overse
+## Gamma = -0.0165 | Words (3): entri_level, entri, data_entri
+## Gamma = -0.0163 | Words (2): fun, friend
+## Gamma = -0.0160 | Words (2): everi_aspect, respect_integr
 \end{verbatim}
 
 Final predicitons:
@@ -1331,16 +1632,16 @@ Final predicitons:
 
 \begin{verbatim}
 ##            Model MSPE_Diff  t_stat    p_value Sig_5pct
-##     Baseline_OLS  -0.09949 -36.524 1.040e-266     TRUE
-##         Full_OLS  -0.01249 -10.568  6.699e-26     TRUE
-##    Factor_PCA_30  -0.03588 -20.788  4.346e-93     TRUE
-##    Factor_PLS_CV  -0.00821 -11.713  2.197e-31     TRUE
-##            Lasso  -0.00143  -2.415  1.576e-02     TRUE
-##      Elastic_Net  -0.00140  -2.391  1.682e-02     TRUE
-##   Adaptive_Lasso  -0.00388  -5.290  1.264e-07     TRUE
-##  Hybrid_FA_Lasso  -0.00122  -2.244  2.484e-02     TRUE
-##   Hybrid_FA_ENet  -0.00120  -2.261  2.380e-02     TRUE
-##   Tree_Agg_Lasso  -0.00141  -2.577  9.986e-03     TRUE
+##     Baseline_OLS  -0.10240 -36.140 1.244e-261     TRUE
+##         Full_OLS  -0.02329 -14.958  8.552e-50     TRUE
+##    Factor_PCA_30  -0.04173 -21.672 9.564e-101     TRUE
+##    Factor_PLS_CV  -0.01115 -13.252  1.367e-39     TRUE
+##            Lasso  -0.00135  -2.097  3.602e-02     TRUE
+##      Elastic_Net  -0.00134  -2.097  3.606e-02     TRUE
+##   Adaptive_Lasso  -0.00481  -6.046  1.565e-09     TRUE
+##  Hybrid_FA_Lasso  -0.00103  -1.599  1.100e-01    FALSE
+##   Hybrid_FA_ENet  -0.00106  -1.633  1.024e-01    FALSE
+##   Tree_Agg_Lasso  -0.00132  -2.109  3.501e-02     TRUE
 \end{verbatim}
 
 Visual comparison.
@@ -1500,7 +1801,7 @@ Visual comparison.
 \end{Highlighting}
 \end{Shaded}
 
-\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-20-1.pdf}}
+\pandocbounded{\includegraphics[keepaspectratio]{JobAnalysis_files/figure-latex/unnamed-chunk-25-1.pdf}}
 
 \begin{Shaded}
 \begin{Highlighting}[]
@@ -1508,5 +1809,72 @@ Visual comparison.
 \end{Highlighting}
 \end{Shaded}
 
+\section{Inference on Factor Models}\label{inference-on-factor-models}
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\FunctionTok{library}\NormalTok{(lmtest)}
+\end{Highlighting}
+\end{Shaded}
+
+\begin{verbatim}
+## Loading required package: zoo
+\end{verbatim}
+
+\begin{verbatim}
+## 
+## Attaching package: 'zoo'
+\end{verbatim}
+
+\begin{verbatim}
+## The following object is masked from 'package:quanteda':
+## 
+##     index
+\end{verbatim}
+
+\begin{verbatim}
+## The following objects are masked from 'package:base':
+## 
+##     as.Date, as.Date.numeric
+\end{verbatim}
+
+\begin{Shaded}
+\begin{Highlighting}[]
+\FunctionTok{library}\NormalTok{(sandwich)}
+
+\CommentTok{\# 1. Extract 30 PCA factors from all text features EXCEPT the target skills}
+\NormalTok{other\_cols }\OtherTok{\textless{}{-}} \FunctionTok{setdiff}\NormalTok{(}\FunctionTok{colnames}\NormalTok{(X\_text\_bin), target\_skills)}
+\NormalTok{pca\_inf    }\OtherTok{\textless{}{-}} \FunctionTok{prcomp\_irlba}\NormalTok{(X\_text\_bin[, other\_cols], }\AttributeTok{n =} \DecValTok{30}\NormalTok{, }\AttributeTok{center =} \ConstantTok{TRUE}\NormalTok{, }\AttributeTok{scale. =} \ConstantTok{TRUE}\NormalTok{)}
+
+\CommentTok{\# 2. Regress y on controls + target skills + 30 latent text factors}
+\NormalTok{fa\_inf\_df }\OtherTok{\textless{}{-}} \FunctionTok{cbind}\NormalTok{(}
+  \FunctionTok{as.data.frame}\NormalTok{(}\FunctionTok{as.matrix}\NormalTok{(X\_ctrl)),}
+  \FunctionTok{as.data.frame}\NormalTok{(}\FunctionTok{as.matrix}\NormalTok{(X\_text\_bin[, target\_skills])),}
+  \FunctionTok{as.data.frame}\NormalTok{(pca\_inf}\SpecialCharTok{$}\NormalTok{x)}
+\NormalTok{)}
+
+\NormalTok{fit\_fa\_inf }\OtherTok{\textless{}{-}} \FunctionTok{lm}\NormalTok{(y }\SpecialCharTok{\textasciitilde{}}\NormalTok{ ., }\AttributeTok{data =}\NormalTok{ fa\_inf\_df)}
+
+\CommentTok{\# 3. Heteroskedasticity{-}robust (HC1) inference on the target skills}
+\NormalTok{rob\_res }\OtherTok{\textless{}{-}} \FunctionTok{coeftest}\NormalTok{(fit\_fa\_inf, }\AttributeTok{vcov =} \FunctionTok{vcovHC}\NormalTok{(fit\_fa\_inf, }\AttributeTok{type =} \StringTok{"HC1"}\NormalTok{))}
+\FunctionTok{print}\NormalTok{(}\FunctionTok{round}\NormalTok{(rob\_res[target\_skills, ], }\DecValTok{4}\NormalTok{))}
+\end{Highlighting}
+\end{Shaded}
+
+\begin{verbatim}
+##              Estimate Std. Error t value Pr(>|t|)
+## python         0.0684     0.0113  6.0498   0.0000
+## sql           -0.0446     0.0100 -4.4689   0.0000
+## excel         -0.0297     0.0043 -6.8704   0.0000
+## cloud          0.0627     0.0097  6.4398   0.0000
+## ai             0.0405     0.0136  2.9822   0.0029
+## machin_learn   0.0607     0.0173  3.5097   0.0004
+## manag          0.0430     0.0054  8.0099   0.0000
+## leadership     0.0559     0.0051 10.9649   0.0000
+## communic      -0.0371     0.0048 -7.7551   0.0000
+## sale           0.0041     0.0058  0.7176   0.4730
+## nurs          -0.0728     0.0143 -5.0941   0.0000
+## account        0.0138     0.0047  2.9322   0.0034
+\end{verbatim}
 
 \end{document}

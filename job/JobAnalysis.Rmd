@@ -3,8 +3,8 @@ title: "JobAnalysis"
 author: "Can"
 date: "2026-11-20"
 output:
-  pdf_document: default
   html_document: default
+  pdf_document: default
 ---
 
 ```{r setup, include=FALSE}
@@ -78,52 +78,118 @@ I remove the EEO Legal Boilerplate as well.
 library(quanteda)
 library(Matrix)
 
-binary <- FALSE
-
-# 1. Unigram leakage & boilerplate (use * wildcards to catch all word forms before stemming)
+# 1. Expanded unigram leakage & non-skill boilerplate (wildcards match before stemming)
 leakage_words <- c(
+  # Salary / compensation leakage
   "salary", "salaries", "pay", "paid", "compensation", "base", "bonus", "bonuses",
   "usd", "dollar", "dollars", "hour", "hourly", "hr", "year", "years", "yearly", "yr",
   "annum", "annual", "annually", "month", "monthly", "week", "weekly", "k",
   "range", "rate", "rates", "ote", "commission", "commissions", "equity",
   "stipend", "401k", "401", "benefits", "competitive", "doe",
-  "eeo", "discrimin*", "race", "religion", "citizenship", "opportun*", "unlaw*"
+  # EEO / ADA legal boilerplate
+  "eeo", "discrimin*", "race", "religion", "citizenship", "opportun*", "unlaw*",
+  "accommod*", "disabl*", "protect*", "ancestri*", "equal*", "veteran*", "gender",
+  # Perks, schedules, and scraping/application noise
+  "dental", "vision", "medic*", "perk*", "discount*",
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "id", "resum*", "today", "readi*"
 )
 
-# 2. Tokenize and build unigrams + bigrams
+# 2. Tokenize with padding = TRUE to prevent non-adjacent words from forming artificial bigrams
 toks <- corpus(jobs, text_field = "full_text") %>%
   tokens(remove_punct = TRUE, remove_numbers = TRUE, remove_symbols = TRUE, remove_url = TRUE) %>%
   tokens_tolower() %>%
-  tokens_remove(c(stopwords("en"), leakage_words)) %>%
+  tokens_remove(c(stopwords("en"), leakage_words), padding = TRUE) %>%
   tokens_wordstem() %>%
   tokens_ngrams(n = 1:2)
 
-# 3. Build DTM, remove bigram scraping artifacts, and trim sparsity
-dfm_mat <- dfm(toks) %>%
-  dfm_remove(c("job_id", "job_detail", "job_shift")) %>%
-  dfm_trim(min_docfreq = 0.01, max_docfreq = 0.80, docfreq_type = "prop")
+# Build untrimmed DFM and drop empty padding tokens + remaining bigram scraping artifacts
+dfm_raw <- dfm(toks) %>%
+  dfm_remove(c("", "job_id", "job_detail", "job_shift", "resum_cover"))
 
-# TF-IDF weighting (alternative: dfm_weight(dfm_mat, scheme = "boolean") for 0/1 presence)
-if (binary == FALSE) {
-  X_text <- dfm_tfidf(dfm_mat) %>% as("dgCMatrix")
-} else {
-  X_text_bin <- dfm_weight(dfm_mat, scheme = "boolean") %>% as("dgCMatrix")
-}
+# 3. Train/test split BEFORE trimming & TF-IDF to prevent data leakage
+set.seed(42)
+train_idx <- sample(seq_len(nrow(jobs)), size = floor(0.8 * nrow(jobs)))
 
+```
+Check how many features would stay based on the min_docfreq chosen.
+
+```{r}
+library(ggplot2)
+
+# 1. Compute document frequency proportion for every untrimmed feature (training set)
+dfm_tr_raw <- dfm_raw[train_idx, ]
+prop_freq  <- docfreq(dfm_tr_raw) / ndoc(dfm_tr_raw)
+
+# 2. Evaluate a grid of min_docfreq cutoffs (keeping max_docfreq = 0.80 fixed)
+cutoffs <- c(0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05)
+
+vocab_curve <- data.frame(
+  min_docfreq = cutoffs,
+  n_features  = sapply(cutoffs, function(c) sum(prop_freq >= c & prop_freq <= 0.80))
+)
+print(vocab_curve, row.names = FALSE)
+
+# 3. Plot the retention curve
+ggplot(vocab_curve, aes(x = min_docfreq * 100, y = n_features)) +
+  geom_line(color = "#1B4F72", linewidth = 0.9) +
+  geom_point(color = "#1B4F72", size = 2.4) +
+  geom_vline(xintercept = c(0.5, 1.0), linetype = "dashed", color = "#C0392B", linewidth = 0.6) +
+  annotate("text", x = 0.55, y = max(vocab_curve$n_features) * 0.92,
+           label = "0.5%", color = "#C0392B", hjust = 0, size = 3.3, fontface = "bold") +
+  annotate("text", x = 1.05, y = max(vocab_curve$n_features) * 0.82,
+           label = "1.0%", color = "#C0392B", hjust = 0, size = 3.3, fontface = "bold") +
+  labs(
+    title    = "Vocabulary Size vs. Minimum Document Frequency Cutoff",
+    subtitle = "Training Set Unigrams + Bigrams (max_docfreq fixed at 80%)",
+    x        = "Minimum Document Frequency (% of Job Postings)",
+    y        = "Number of Retained Text Features (p)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Create the training and testing DFM. 
+
+```{r}
+
+# Trim vocabulary strictly on TRAINING data (lower min_docfreq to 0.005 if you want rarer skills like "aws")
+dfm_tr <- dfm_trim(dfm_raw[train_idx, ], min_docfreq = 0.005, max_docfreq = 0.80, docfreq_type = "prop")
+dfm_te <- dfm_match(dfm_raw[-train_idx, ], features = featnames(dfm_tr))
+
+# Compute IDF strictly on TRAINING data (base-10 log, matching quanteda::dfm_tfidf default)
+idf_tr <- log10(ndoc(dfm_tr) / docfreq(dfm_tr))
+
+# Apply training IDF weights to both train and test sets (for prediction models)
+X_text_tr <- as(dfm_tr, "dgCMatrix") %*% Diagonal(x = idf_tr)
+X_text_te <- as(dfm_te, "dgCMatrix") %*% Diagonal(x = idf_tr)
+colnames(X_text_tr) <- colnames(X_text_te) <- featnames(dfm_tr)
+
+# Binary 0/1 presence matrices (for PDS/DSL inference and optionally Tree-Guided Aggregation)
+dfm_all_matched <- dfm_match(dfm_raw, features = featnames(dfm_tr))
+X_text_bin    <- dfm_weight(dfm_all_matched, scheme = "boolean") %>% as("dgCMatrix")
+X_text_bin_tr <- X_text_bin[train_idx, ]
+X_text_bin_te <- X_text_bin[-train_idx, ]
 
 # 4. Build sparse dummy matrix for controls (excluding intercept)
 X_ctrl <- sparse.model.matrix(~ exp_level + work_type + remote + state, data = jobs)[, -1]
-
-# Combine controls + text into one matrix
-X_full <- cbind(X_ctrl, X_text)
 y      <- jobs$log_wage
 
-cat("Untrimmed DTM features:", ncol(dfm(toks)), "| Trimmed p:", ncol(X_full), "\n")
+# Assemble train/test matrices for downstream models
+X_tr <- cbind(X_ctrl[train_idx, ],  X_text_tr)
+X_te <- cbind(X_ctrl[-train_idx, ], X_text_te)
+y_tr <- y[train_idx]
+y_te <- y[-train_idx]
 
 p_ctrl <- ncol(X_ctrl)
-p_text <- ncol(X_text)
-cat("Controls:", p_ctrl, "| Text features:", p_text, "| Total p:", ncol(X_full), "\n")
+p_text <- ncol(X_text_tr)
+cat("Untrimmed DTM features:", ncol(dfm_raw), "| Trimmed text p:", p_text,
+    "| Controls:", p_ctrl, "| Total p:", ncol(X_tr), "\n")
 ```
+
+
+
+# Penalised Regressions
 
 First penalised regression models.
 
@@ -131,12 +197,6 @@ First penalised regression models.
 library(glmnet)
 library(irlba)
 library(Matrix)
-
-set.seed(42)
-train_idx <- sample(seq_len(nrow(X_full)), size = floor(0.8 * nrow(X_full)))
-
-X_tr <- X_full[train_idx, ];  X_te <- X_full[-train_idx, ]
-y_tr <- y[train_idx];         y_te <- y[-train_idx]
 
 # Keep controls unpenalized (0), penalize text features (1)
 pf_base <- c(rep(0, p_ctrl), rep(1, p_text))
@@ -158,7 +218,7 @@ cv_elastic <- cv.glmnet(X_tr, y_tr, alpha = 0.5, penalty.factor = pf_base)
 
 # Adaptive Lasso (Ridge initial weights on text columns)
 ridge_coefs  <- as.numeric(coef(cv_ridge, s = "lambda.min"))[-1]
-adapt_w_text <- 1 / (abs(ridge_coefs[(p_ctrl + 1):ncol(X_full)]) + 1e-7)
+adapt_w_text <- 1 / (abs(ridge_coefs[(p_ctrl + 1):ncol(X_tr)]) + 1e-7)
 pf_adapt     <- c(rep(0, p_ctrl), adapt_w_text)
 cv_adapt     <- cv.glmnet(X_tr, y_tr, alpha = 1, penalty.factor = pf_adapt)
 
@@ -168,13 +228,12 @@ pred_elastic <- as.numeric(predict(cv_elastic, s = "lambda.min", newx = X_te))
 pred_adapt   <- as.numeric(predict(cv_adapt,   s = "lambda.min", newx = X_te))
 ```
 
+# Factor Models
+
 Now factor models.
 
 ```{r}
 # --- 2. Factor-Augmented Regression (Unsupervised PCA via irlba) ---
-X_text_tr <- X_text[train_idx, ]
-X_text_te <- X_text[-train_idx, ]
-
 r_max   <- 50
 pca_fit <- prcomp_irlba(X_text_tr, n = r_max, center = TRUE, scale. = TRUE)
 F_tr    <- pca_fit$x
@@ -377,7 +436,7 @@ cat("Non-zero text terms -> Ridge:", count_nz(cv_ridge),
 # 2. Sanity check: inspect the top 15 positive and negative Lasso text coefficients
 lasso_b <- as.numeric(coef(cv_lasso, s = "lambda.min"))[-1]
 text_b  <- lasso_b[(p_ctrl + 1):length(lasso_b)]
-names(text_b) <- colnames(X_text)
+names(text_b) <- colnames(X_text_tr)
 
 cat("\nTop 15 Highest-Wage Terms:\n")
 print(round(sort(text_b, decreasing = TRUE)[1:15], 4))
@@ -421,22 +480,26 @@ library(hdm)
 # 1. Check which target skills exist in your stemmed DTM
 candidates <- c("python", "sql", "excel", "cloud", "aws", "ai", "machin_learn",
                 "manag", "leadership", "communic", "sale", "nurs", "account")
-target_skills <- intersect(candidates, colnames(X_text))
+target_skills <- intersect(candidates, colnames(X_text_bin))
 print(target_skills)
 
 # 2. For computational speed in desla, keep controls + top 500 text features (plus targets)
-top_terms <- names(sort(colSums(X_text > 0), decreasing = TRUE))[1:500]
+top_terms <- names(sort(colSums(X_text_bin > 0), decreasing = TRUE))[1:500]
 keep_text <- union(top_terms, target_skills)
+binary <- TRUE
 
 if (binary == FALSE) {
   X_inf <- cbind(as.matrix(X_ctrl), as.matrix(X_text[, keep_text]))
 } else {
-  X_inf_bin  <- cbind(as.matrix(X_ctrl), as.matrix(X_text_bin[, keep_text]))
+  X_inf  <- cbind(as.matrix(X_ctrl), as.matrix(X_text_bin[, keep_text]))
 }
 
 H_idx <- which(colnames(X_inf) %in% target_skills)
 
 ```
+# PDS
+
+Post-Double Selection Inference technique.
 
 ```{r}
 # Runs valid high-dimensional inference on the columns in H_idx
@@ -555,6 +618,143 @@ set.seed(42)
 ci_joint <- confint(ds_fit, level = 0.95, joint = TRUE)
 print(round(ci_joint, 4))
 ```
+# DSL
+
+Do Desparsified Lasso Inference technique.
+
+```{r}
+library(desla)
+
+# --- Desparsified Lasso (DSL) Robustness Check & Comparison with PDS ---
+# Fits DSL only for the 12 target skills in H_idx (feasible; ~1-3 min)
+# Note: Use a subset or run once and saveRDS() since N = 33,789 takes ~1-3 minutes
+if (!file.exists("dsl_fit.rds")) {
+  set.seed(42)
+  sub_idx <- sample(seq_len(nrow(X_inf)), 5000)
+
+  X_sub <- X_inf[sub_idx, ]
+  y_sub <- y[sub_idx]
+
+  # Drop constant columns in the subsample
+  non_const <- apply(X_sub, 2, function(col) var(col) > 0)
+  X_sub     <- X_sub[, non_const, drop = FALSE]
+
+  # Recompute H_sub and capture the exact skill names in column order
+  H_sub      <- which(colnames(X_sub) %in% target_skills)
+  dsl_skills <- colnames(X_sub)[H_sub]
+
+  dsl_fit <- desla(
+    X        = X_sub,
+    y        = y_sub,
+    H        = H_sub,
+    alphas   = 0.05,
+    parallel = TRUE,
+    threads  = 4
+  )
+
+  # Sanity check before saving
+  stopifnot(length(dsl_skills) == length(dsl_fit$bhat))
+
+  # Save BOTH the fit and its exact skill labels together
+  saveRDS(list(fit = dsl_fit, skills = dsl_skills), "dsl_fit.rds")
+} else {
+  dsl_cache  <- readRDS("dsl_fit.rds")
+  dsl_fit    <- dsl_cache$fit
+  dsl_skills <- dsl_cache$skills
+}
+```
+
+Compare DSL and PDS.
+
+```{r}
+# 1. Extract DSL estimates, SEs, z-stats, and FWER-adjusted p-values
+dsl_est   <- as.numeric(dsl_fit$bhat)
+dsl_se    <- as.numeric(dsl_fit$standard_errors)
+dsl_p_raw <- 2 * (1 - pnorm(abs(dsl_est / dsl_se)))
+
+dsl_df <- data.frame(
+  raw_skill   = dsl_skills,
+  DSL_Est     = dsl_est,
+  DSL_SE      = dsl_se,
+  DSL_CI_Low  = as.numeric(dsl_fit$intervals[, 1]),
+  DSL_CI_High = as.numeric(dsl_fit$intervals[, 3]),
+  DSL_p_raw   = dsl_p_raw,
+  DSL_p_bonf  = p.adjust(dsl_p_raw, method = "bonferroni"),
+  DSL_p_holm  = p.adjust(dsl_p_raw, method = "holm"),
+  stringsAsFactors = FALSE
+)
+
+print(dsl_df, digits = 4, row.names = FALSE)
+
+# Joint Wald test (H0: all target skill coefficients = 0)
+wald_res <- dsl_fit$wald_test$joint_test
+cat(sprintf("\nJoint Wald Test (H0: beta_H = 0): chi2(%d) = %.2f, p-value = %.3e\n",
+            length(dsl_skills), wald_res["test_stat"], wald_res["p_value"]))
+
+# 2. Extract PDS results from ds_fit and merge side-by-side
+pds_sum <- as.data.frame(summary(ds_fit)$coefficients)
+pds_ci  <- confint(ds_fit)
+
+pds_df <- data.frame(
+  raw_skill    = rownames(pds_sum),
+  PDS_Est      = pds_sum[, "Estimate."],
+  PDS_SE       = pds_sum[, "Std. Error"],
+  PDS_CI_Low   = pds_ci[, 1],
+  PDS_CI_High  = pds_ci[, 2],
+  PDS_p_bonf   = p.adjust(pds_sum[, "Pr(>|t|)"], method = "bonferroni"),
+  PDS_p_holm   = p.adjust(pds_sum[, "Pr(>|t|)"], method = "holm"),
+  stringsAsFactors = FALSE
+)
+
+comp_inf <- merge(pds_df, dsl_df, by = "raw_skill") %>%
+  mutate(
+    Skill       = ifelse(raw_skill %in% names(label_map), label_map[raw_skill], raw_skill),
+    Est_Diff    = PDS_Est - DSL_Est,
+    SE_Ratio    = DSL_SE / PDS_SE,
+    Both_Sig_Bonf = (PDS_p_bonf < 0.05) & (DSL_p_bonf < 0.05)
+  ) %>%
+  arrange(desc(PDS_Est))
+
+#print(dsl_df, digits = 4)
+
+# Print compact comparison table
+print(
+  comp_inf[, c("Skill", "PDS_Est", "PDS_SE", "DSL_Est", "DSL_SE", "SE_Ratio", "Both_Sig_Bonf")],
+  digits = 4, row.names = FALSE
+)
+```
+
+Visualise this difference.
+
+```{r}
+# 3. Side-by-side 95% CI plot (PDS vs. DSL)
+plot_comp <- rbind(
+  data.frame(Skill = comp_inf$Skill, Method = "Post-Double-Selection (PDS)",
+             Est = comp_inf$PDS_Est, Low = comp_inf$PDS_CI_Low, High = comp_inf$PDS_CI_High),
+  data.frame(Skill = comp_inf$Skill, Method = "Desparsified Lasso (DSL)",
+             Est = comp_inf$DSL_Est, Low = comp_inf$DSL_CI_Low, High = comp_inf$DSL_CI_High)
+)
+
+p_pds_dsl <- ggplot(plot_comp, aes(x = Est, y = reorder(Skill, Est), color = Method)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_errorbar(aes(xmin = Low, xmax = High), orientation = "y",
+                width = 0.25, linewidth = 0.7, position = position_dodge(width = 0.5)) +
+  geom_point(size = 2.4, position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = c("Post-Double-Selection (PDS)" = "#1B4F72",
+                                "Desparsified Lasso (DSL)"    = "#C0392B")) +
+  labs(
+    title    = "Inference Robustness Check: PDS vs. Desparsified Lasso",
+    subtitle = "95% Pointwise Confidence Intervals across 12 Target Labor-Market Skills",
+    x        = "Estimated Effect on Log Annual Wage (per 1-unit TF-IDF)",
+    y        = NULL, color = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+
+print(p_pds_dsl)
+ggsave("pds_vs_dsl_comparison.png", plot = p_pds_dsl, width = 8, height = 5.5, dpi = 300)
+```
+
 
 # Tree-Guided Aggregation
 
@@ -908,4 +1108,105 @@ p_horse_race <- (p_mspe | p_r2) +
 print(p_horse_race)
 ggsave("model_performance_comparison.png", plot = p_horse_race, width = 12, height = 5.8, dpi = 300)
 ```
+
+# Inference on Factor Models
+
+```{r}
+library(lmtest)
+library(sandwich)
+
+# 1. Extract 30 PCA factors from all text features EXCEPT the target skills
+other_cols <- setdiff(colnames(X_text_bin), target_skills)
+pca_inf    <- prcomp_irlba(X_text_bin[, other_cols], n = 30, center = TRUE, scale. = TRUE)
+
+# 2. Regress y on controls + target skills + 30 latent text factors
+fa_inf_df <- cbind(
+  as.data.frame(as.matrix(X_ctrl)),
+  as.data.frame(as.matrix(X_text_bin[, target_skills])),
+  as.data.frame(pca_inf$x)
+)
+
+fit_fa_inf <- lm(y ~ ., data = fa_inf_df)
+
+# 3. Heteroskedasticity-robust (HC1) inference on the target skills
+rob_res <- coeftest(fit_fa_inf, vcov = vcovHC(fit_fa_inf, type = "HC1"))
+print(round(rob_res[target_skills, ], 4))
+```
+
+Compare all 3 inference methods.
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# 1. Extract Factor-Augmented (30 PCs) estimates & 95% HC1 CIs for target skills
+fa_mat <- rob_res[target_skills, , drop = FALSE]
+fa_est <- as.numeric(fa_mat[, "Estimate"])
+fa_se  <- as.numeric(fa_mat[, "Std. Error"])
+z_crit <- qnorm(0.975)
+
+fa_df <- data.frame(
+  raw_skill  = rownames(fa_mat),
+  Method     = "Factor-Augmented (30 PCs)",
+  Est        = fa_est,
+  Low        = fa_est - z_crit * fa_se,
+  High       = fa_est + z_crit * fa_se,
+  stringsAsFactors = FALSE
+)
+
+# 2. Stack PDS, DSL, and Factor-Augmented results into one plotting frame
+plot_3way <- bind_rows(
+  data.frame(raw_skill = pds_df$raw_skill, Method = "Post-Double-Selection (PDS)",
+             Est = pds_df$PDS_Est, Low = pds_df$PDS_CI_Low, High = pds_df$PDS_CI_High),
+  data.frame(raw_skill = dsl_df$raw_skill, Method = "Desparsified Lasso (DSL)",
+             Est = dsl_df$DSL_Est, Low = dsl_df$DSL_CI_Low, High = dsl_df$DSL_CI_High),
+  fa_df
+) %>%
+  mutate(
+    Skill  = ifelse(raw_skill %in% names(label_map), label_map[raw_skill], raw_skill),
+    Method = factor(Method, levels = c(
+      "Post-Double-Selection (PDS)",
+      "Desparsified Lasso (DSL)",
+      "Factor-Augmented (30 PCs)"
+    ))
+  )
+
+# Order skills by PDS point estimate for clean visual flow
+skill_order <- plot_3way %>%
+  filter(Method == "Post-Double-Selection (PDS)") %>%
+  arrange(Est) %>%
+  pull(Skill)
+
+plot_3way$Skill <- factor(plot_3way$Skill, levels = skill_order)
+
+# 3. Build 3-way forest plot
+p_inf_3way <- ggplot(plot_3way, aes(x = Est, y = Skill, color = Method)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40", linewidth = 0.6) +
+  geom_errorbar(aes(xmin = Low, xmax = High), orientation = "y",
+                width = 0.25, linewidth = 0.65, position = position_dodge(width = 0.6)) +
+  geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
+  scale_color_manual(values = c(
+    "Post-Double-Selection (PDS)" = "#1B4F72",
+    "Desparsified Lasso (DSL)"    = "#C0392B",
+    "Factor-Augmented (30 PCs)"   = "#D4AC0D"
+  )) +
+  labs(
+    title    = "High-Dimensional Skill Wage Premia Across Inference Methods",
+    subtitle = "95% Pointwise Confidence Intervals (Binary Skill Presence)",
+    x        = "Estimated Effect on Log Annual Base Wage",
+    y        = NULL,
+    color    = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position  = "bottom",
+    panel.grid.minor = element_blank(),
+    plot.title       = element_text(face = "bold"),
+    axis.text.y      = element_text(color = "black", size = 10)
+  )
+
+print(p_inf_3way)
+ggsave("inference_3way_comparison.png", plot = p_inf_3way, width = 8.5, height = 6, dpi = 300)
+```
+
 
