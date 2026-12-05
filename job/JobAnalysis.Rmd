@@ -100,6 +100,7 @@ toks <- corpus(jobs, text_field = "full_text") %>%
   tokens(remove_punct = TRUE, remove_numbers = TRUE, remove_symbols = TRUE, remove_url = TRUE) %>%
   tokens_tolower() %>%
   tokens_remove(c(stopwords("en"), leakage_words), padding = TRUE) %>%
+  tokens_select(min_nchar = 2, padding = TRUE) %>%
   tokens_wordstem() %>%
   tokens_ngrams(n = 1:2)
 
@@ -514,6 +515,50 @@ sparsity_tradeoff <- rbind(
 print(sparsity_tradeoff)
 ```
 
+# Vocabulary Audit
+
+```{r}
+vocab <- featnames(dfm_tr)
+doc_prop <- docfreq(dfm_tr) / ndoc(dfm_tr)
+
+# 1. Very short tokens (1-2 chars): catches stray letters like "f" (from M/F) or "s"
+short_toks <- vocab[nchar(vocab) <= 2]
+cat("Short tokens (<= 2 chars):", length(short_toks), "\n")
+print(short_toks)
+
+# 2. Top 40 most frequent terms (sitting just below max_docfreq = 0.80)
+cat("\nTop 40 Most Frequent Terms (% of postings):\n")
+print(round(sort(doc_prop, decreasing = TRUE)[1:40] * 100, 1))
+
+# 3. Unbiased human audit: random sample of 60 retained features
+set.seed(42)
+cat("\nRandom Sample of 60 Retained Features:\n")
+print(sample(vocab, 60))
+
+# 4. What is driving Unsupervised PCA? (Top 15 loadings of PC1 and PC2)
+cat("\nTop 15 Terms Driving PC1 (highest absolute loadings):\n")
+pc1 <- pca_fit$rotation[, 1]
+print(round(pc1[order(abs(pc1), decreasing = TRUE)[1:15]], 4))
+
+cat("\nTop 15 Terms Driving PC2 (highest absolute loadings):\n")
+pc2 <- pca_fit$rotation[, 2]
+print(round(pc2[order(abs(pc2), decreasing = TRUE)[1:15]], 4))
+
+# 5. Residual scraping / HTML / formatting junk check
+weird_toks <- vocab[grepl("^[0-9]|[^a-z_]|__|amp|nbsp|http|www", vocab)]
+cat("\nPotentially malformed / HTML tokens:", length(weird_toks), "\n")
+print(head(weird_toks, 40))
+```
+Check PC1 and PC2
+
+```{r}
+rownames(pca_fit$rotation) <- colnames(X_text_tr)
+print(round(pca_fit$rotation[order(abs(pca_fit$rotation[, 1]), decreasing = TRUE)[1:15], 1], 4))
+print(round(pca_fit$rotation[order(abs(pca_fit$rotation[, 2]), decreasing = TRUE)[1:15], 2], 4))
+```
+
+
+
 # Looking at Target Skills
 
 ```{r}
@@ -521,7 +566,7 @@ library(desla)
 library(hdm)
 
 # 1. Check which target skills exist in your stemmed DTM
-candidates <- c("python", "sql", "excel", "cloud", "aws", "ai", "machin_learn",
+candidates <- c("python", "sql", "excel", "cloud", "aw", "ai", "machin_learn",
                 "manag", "leadership", "communic", "sale", "nurs", "account")
 target_skills <- intersect(candidates, colnames(X_text_bin))
 print(target_skills)
@@ -579,6 +624,7 @@ label_map <- c(
   sql          = "SQL",
   ai           = "AI",
   cloud        = "Cloud",
+  aw           = "AWS",
   nurs         = "Nursing",
   account      = "Accounting / Account",
   sale         = "Sales",
@@ -587,17 +633,18 @@ label_map <- c(
 )
 
 bonf_alpha <- 0.05 / nrow(plot_df)
+bonf_label <- sprintf("Significant (Bonferroni p < %.4f)", bonf_alpha)
 
 plot_df <- plot_df %>%
   mutate(
     label = ifelse(raw_skill %in% names(label_map), label_map[raw_skill], raw_skill),
     sig_group = case_when(
-      p_val < bonf_alpha ~ "Significant (Bonferroni p < 0.0042)",
+      p_val < bonf_alpha ~ bonf_label,
       p_val < 0.05       ~ "Significant (Nominal p < 0.05)",
       TRUE               ~ "Not Significant"
     ),
     sig_group = factor(sig_group, levels = c(
-      "Significant (Bonferroni p < 0.0042)",
+      bonf_label,
       "Significant (Nominal p < 0.05)",
       "Not Significant"
     ))
@@ -608,11 +655,10 @@ p_skills <- ggplot(plot_df, aes(x = estimate, y = reorder(label, estimate), colo
   geom_vline(xintercept = 0, linetype = "dashed", color = "grey40", linewidth = 0.6) +
   geom_errorbarh(aes(xmin = ci_low, xmax = ci_high), height = 0.22, linewidth = 0.75) +
   geom_point(size = 2.8) +
-  scale_color_manual(values = c(
-    "Significant (Bonferroni p < 0.0042)" = "#1B4F72",
-    "Significant (Nominal p < 0.05)"      = "#D4AC0D",
-    "Not Significant"                     = "#95A5A6"
-  )) +
+  scale_color_manual(values = setNames(
+  c("#1B4F72", "#D4AC0D", "#95A5A6"),
+  c(bonf_label, "Significant (Nominal p < 0.05)", "Not Significant")
+)) +
   labs(
     title    = "Estimated Log-Wage Premia of Selected Labor Market Skills",
     subtitle = "Double-Selection Lasso (rlassoEffects) with 95% Confidence Intervals",
