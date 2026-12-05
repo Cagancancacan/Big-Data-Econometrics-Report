@@ -233,16 +233,36 @@ pred_adapt   <- as.numeric(predict(cv_adapt,   s = "lambda.min", newx = X_te))
 Now factor models.
 
 ```{r}
-# --- 2. Factor-Augmented Regression (Unsupervised PCA via irlba) ---
+# 2. Factor-Augmented Regression (Unsupervised PCA via irlba)
 r_max   <- 50
 pca_fit <- prcomp_irlba(X_text_tr, n = r_max, center = TRUE, scale. = TRUE)
 F_tr    <- pca_fit$x
 F_te    <- predict(pca_fit, newdata = X_text_te)
 
-r_opt   <- 30
-fa_tr   <- cbind(ols_df_tr, as.data.frame(F_tr[, 1:r_opt]))
-fa_te   <- cbind(ols_df_te, as.data.frame(F_te[, 1:r_opt]))
-fit_fa  <- lm(y_tr ~ ., data = fa_tr)
+# --- Bai & Ng (2002) Information Criteria (IC1, IC2, IC3) ---
+n_tr   <- nrow(X_text_tr)
+p_tr   <- ncol(X_text_tr)
+k_seq  <- 0:r_max
+V_k    <- 1 - c(0, cumsum((pca_fit$sdev^2) / p_tr))
+
+g1 <- ((n_tr + p_tr) / (n_tr * p_tr)) * log((n_tr * p_tr) / (n_tr + p_tr))
+g2 <- ((n_tr + p_tr) / (n_tr * p_tr)) * log(min(n_tr, p_tr))
+g3 <- log(min(n_tr, p_tr)) / min(n_tr, p_tr)
+
+IC1 <- log(V_k) + k_seq * g1
+IC2 <- log(V_k) + k_seq * g2
+IC3 <- log(V_k) + k_seq * g3
+
+cat("Bai & Ng optimal r -> IC1:", k_seq[which.min(IC1)],
+    "| IC2:", k_seq[which.min(IC2)],
+    "| IC3:", k_seq[which.min(IC3)], "\n")
+
+# Select r_opt via IC2 (39) instead of hardcoding 30
+r_opt <- k_seq[which.min(IC2)]
+
+fa_tr  <- cbind(ols_df_tr, as.data.frame(F_tr[, 1:r_opt]))
+fa_te  <- cbind(ols_df_te, as.data.frame(F_te[, 1:r_opt]))
+fit_fa <- lm(y_tr ~ ., data = fa_tr)
 pred_fa <- predict(fit_fa, newdata = fa_te)
 
 # --- 3. NEW: Partial Least Squares (Supervised Sparse PLS1) ---
@@ -340,6 +360,12 @@ pls_full <- fit_sparse_pls(X_text_tr, resid(fit_ols), X_text_te, ncomp = m_opt)
 fit_pls_cv  <- lm(y_tr ~ ., data = cbind(ols_df_tr, as.data.frame(pls_full$T_tr)))
 pred_pls_cv <- predict(fit_pls_cv, newdata = cbind(ols_df_te, as.data.frame(pls_full$T_te)))
 
+
+```
+
+# Hybrid Methods
+
+```{r}
 # --- 4. NEW: Hybrid Factor-Augmented Penalized Regression ---
 # Combine controls + 30 PCA factors (unpenalized) + raw text terms (penalized)
 X_hyb_tr <- cbind(X_ctrl[train_idx, ],  Matrix(F_tr[, 1:r_opt], sparse = TRUE), X_text_tr)
@@ -353,6 +379,8 @@ cv_hyb_elastic <- cv.glmnet(X_hyb_tr, y_tr, alpha = 0.5, penalty.factor = pf_hyb
 pred_hyb_lasso   <- as.numeric(predict(cv_hyb_lasso,   s = "lambda.min", newx = X_hyb_te))
 pred_hyb_elastic <- as.numeric(predict(cv_hyb_elastic, s = "lambda.min", newx = X_hyb_te))
 ```
+
+
 Scree plot.
 
 ```{r}
@@ -368,8 +396,8 @@ scree_df <- data.frame(
   Cum_PVE = cum_pve
 )
 
-cat(sprintf("Top 30 PCs explain %.2f%% of total variance in X_text (Top 50: %.2f%%)\n",
-            cum_pve[r_opt], cum_pve[r_max]))
+cat(sprintf("Top %d PCs explain %.2f%% of total variance in X_text (Top %d: %.2f%%)\n",
+            r_opt, cum_pve[r_opt], r_max, cum_pve[r_max]))
 
 # Side-by-side base R scree plot (matches ISLR / lecture style)
 par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1.5))
@@ -385,8 +413,9 @@ plot(scree_df$PC, scree_df$Cum_PVE, type = "b", pch = 19, cex = 0.7, col = "#2E8
 abline(v = r_opt, col = "red", lty = 2, lwd = 1.5)
 
 par(mfrow = c(1, 1))
-```
 
+```
+IC shows same behaviour as $g_2(p, n) > g_1(p, n) > g_3(p, n)$, makes sense.
 
 The performance table.
 
@@ -401,7 +430,7 @@ eval_model <- function(pred, actual) {
 results <- rbind(
   Baseline_OLS     = eval_model(pred_ols,         y_te),
   Full_OLS         = eval_model(pred_full_ols,    y_te),
-  Factor_PCA_30    = eval_model(pred_fa,          y_te),
+  Factor_PCA_IC2    = eval_model(pred_fa,          y_te),
   Factor_PLS_CV    = eval_model(pred_pls_cv,      y_te),
   Ridge            = eval_model(pred_ridge,       y_te),
   Lasso            = eval_model(pred_lasso,       y_te),
@@ -444,6 +473,20 @@ print(round(sort(text_b, decreasing = TRUE)[1:15], 4))
 cat("\nTop 15 Lowest-Wage Terms:\n")
 print(round(sort(text_b, decreasing = FALSE)[1:15], 4))
 
+# 1. Compute training-set standard deviation of each text column (sparse-safe)
+col_means <- Matrix::colMeans(X_text_tr)
+col_sds   <- sqrt(pmax(0, Matrix::colMeans(X_text_tr^2) - col_means^2))
+
+# 2. Rescale raw Lasso coefficients to 1-SD log-wage impact: beta_j * sd(X_j)
+std_b <- text_b * col_sds
+names(std_b) <- colnames(X_text_tr)
+
+# 3. Print Top 15 Positive & Negative Standardized Terms
+cat("\nTop 15 Standardized Highest-Wage Terms (1-SD impact on log wage):\n")
+print(round(sort(std_b, decreasing = TRUE)[1:15], 4))
+
+cat("\nTop 15 Standardized Lowest-Wage Terms (1-SD impact on log wage):\n")
+print(round(sort(std_b, decreasing = FALSE)[1:15], 4))
 ```
 
 Now again to see sparsity vs. prediction trade-off using s="lambda.1se" (1-standard-error rule)
@@ -925,7 +968,7 @@ Final predicitons:
 pred_list <- list(
   Baseline_OLS    = pred_ols,
   Full_OLS        = pred_full_ols,
-  Factor_PCA_30   = pred_fa,
+  Factor_PCA_IC2   = pred_fa,
   Factor_PLS_CV   = pred_pls_cv,
   Lasso           = pred_lasso,
   Elastic_Net     = pred_elastic,
@@ -987,7 +1030,7 @@ perf_df <- data.frame(
 label_map <- c(
   Baseline_OLS    = "Baseline OLS",
   Full_OLS        = "Full OLS",
-  Factor_PCA_30   = "Factor PCA (30)",
+  Factor_PCA_30   = "Factor PCA (IC2)",
   Factor_PLS_CV   = "Factor PLS (CV)",
   Ridge           = "Ridge",
   Lasso           = "Lasso",
@@ -1117,7 +1160,7 @@ library(sandwich)
 
 # 1. Extract 30 PCA factors from all text features EXCEPT the target skills
 other_cols <- setdiff(colnames(X_text_bin), target_skills)
-pca_inf    <- prcomp_irlba(X_text_bin[, other_cols], n = 30, center = TRUE, scale. = TRUE)
+pca_inf    <- prcomp_irlba(X_text_bin[, other_cols], n = r_opt, center = TRUE, scale. = TRUE)
 
 # 2. Regress y on controls + target skills + 30 latent text factors
 fa_inf_df <- cbind(
