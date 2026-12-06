@@ -8,7 +8,8 @@ output:
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(cache = TRUE, cache.lazy = FALSE)
+
 ```
 
 ## Data Analysis for BDE Report
@@ -442,8 +443,15 @@ results <- rbind(
 )
 
 print(round(results, 4))
-barplot(results[,1])
-barplot(results[,2])
+op <- par(mar = c(4.5, 9.5, 3, 1))
+
+barplot(results[, 1], horiz = TRUE, las = 1, cex.names = 0.85,
+        xlab = "Test MSPE", main = "Out-of-Sample MSPE by Model")
+
+barplot(results[, 2], horiz = TRUE, las = 1, cex.names = 0.85,
+        xlab = "Out-of-Sample R^2", main = "Out-of-Sample R^2 by Model")
+
+par(op)
 
 plot(m_grid, mean_cv_mspe, type = "b", pch = 19,
      xlab = "Number of PLS Components (M)", ylab = "5-Fold CV MSPE",
@@ -596,7 +604,7 @@ summary(ds_fit)
 confint(ds_fit)
 ```
 
-If X_inf is TF-IDF: A coefficient of 0.0418 for python means a 1-unit increase in the TF-IDF score of "python" is associated with an approximate $+4.2\%$ higher wage. If X_inf is binary 0/1: You can interpret 0.0418 directly as an approximate $+4.27\%$ ($e^{0.0418} - 1$) wage premium for mentioning Python in the ad. Here it is TF-IDF.
+If X_inf is TF-IDF: A coefficient of 0.0418 for python means a 1-unit increase in the TF-IDF score of "python" is associated with an approximate $+4.2\%$ higher wage. If X_inf is binary 0/1: You can interpret 0.0418 directly as an approximate $+4.27\%$ ($e^{0.0418} - 1$) wage premium for mentioning Python in the ad. Here it is binary 0/1 presence.
 
 ```{r}
 library(ggplot2)
@@ -662,7 +670,7 @@ p_skills <- ggplot(plot_df, aes(x = estimate, y = reorder(label, estimate), colo
   labs(
     title    = "Estimated Log-Wage Premia of Selected Labor Market Skills",
     subtitle = "Double-Selection Lasso (rlassoEffects) with 95% Confidence Intervals",
-    x        = "Estimated Effect on Log Annual Wage (per 1-unit TF-IDF)",
+    x        = "Estimated Effect on Log Annual Base Wage (Binary Skill Presence)",
     y        = NULL,
     color    = NULL
   ) +
@@ -833,9 +841,10 @@ p_pds_dsl <- ggplot(plot_comp, aes(x = Est, y = reorder(Skill, Est), color = Met
                                 "Desparsified Lasso (DSL)"    = "#C0392B")) +
   labs(
     title    = "Inference Robustness Check: PDS vs. Desparsified Lasso",
-    subtitle = "95% Pointwise Confidence Intervals across 12 Target Labor-Market Skills",
-    x        = "Estimated Effect on Log Annual Wage (per 1-unit TF-IDF)",
-    y        = NULL, color = NULL
+    subtitle = paste0("95% Pointwise Confidence Intervals across ", nrow(comp_inf), " Target Labor-Market Skills"),
+    x        = "Estimated Effect on Log Annual Base Wage (Binary Skill Presence)",
+    y        = NULL,
+    color    = NULL
   ) +
   theme_minimal(base_size = 11) +
   theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
@@ -1014,7 +1023,7 @@ Final predicitons:
 pred_list <- list(
   Baseline_OLS    = pred_ols,
   Full_OLS        = pred_full_ols,
-  Factor_PCA_IC2   = pred_fa,
+  Factor_PCA_IC2  = pred_fa,
   Factor_PLS_CV   = pred_pls_cv,
   Lasso           = pred_lasso,
   Elastic_Net     = pred_elastic,
@@ -1044,7 +1053,7 @@ print(dm_table, row.names = FALSE)
 ```
 Visual comparison.
 
-```{r}
+```{r, fig.width=12, fig.height=5.8}
 # install.packages("patchwork") # run once if not installed
 library(ggplot2)
 library(dplyr)
@@ -1054,7 +1063,7 @@ library(patchwork)
 results <- rbind(
   Baseline_OLS     = eval_model(pred_ols,         y_te),
   Full_OLS         = eval_model(pred_full_ols,    y_te),
-  Factor_PCA_30    = eval_model(pred_fa,          y_te),
+  Factor_PCA_IC2   = eval_model(pred_fa,          y_te),
   Factor_PLS_CV    = eval_model(pred_pls_cv,      y_te),
   Ridge            = eval_model(pred_ridge,       y_te),
   Lasso            = eval_model(pred_lasso,       y_te),
@@ -1073,10 +1082,10 @@ perf_df <- data.frame(
 )
 
 # Clean display labels and model families
-label_map <- c(
+model_label_map <- c(
   Baseline_OLS    = "Baseline OLS",
   Full_OLS        = "Full OLS",
-  Factor_PCA_30   = "Factor PCA (IC2)",
+  Factor_PCA_IC2  = "Factor PCA (IC2)",
   Factor_PLS_CV   = "Factor PLS (CV)",
   Ridge           = "Ridge",
   Lasso           = "Lasso",
@@ -1089,10 +1098,10 @@ label_map <- c(
 
 perf_df <- perf_df %>%
   mutate(
-    Model = ifelse(raw_name %in% names(label_map), label_map[raw_name], raw_name),
+    Model = ifelse(raw_name %in% names(model_label_map), model_label_map[raw_name], raw_name),
     Family = case_when(
       raw_name %in% c("Baseline_OLS", "Full_OLS")                  ~ "OLS Benchmarks",
-      raw_name %in% c("Factor_PCA_30", "Factor_PLS_CV")            ~ "Factor / Dimension Reduction",
+      raw_name %in% c("Factor_PCA_IC2", "Factor_PLS_CV")           ~ "Factor / Dimension Reduction",
       raw_name %in% c("Hybrid_FA_Lasso", "Hybrid_FA_ENet")         ~ "Hybrid Factor + Penalized",
       raw_name %in% c("Tree_Agg_Lasso")                            ~ "Structured Fusion",
       TRUE                                                         ~ "Penalized Regression"
@@ -1228,22 +1237,24 @@ Compare all 3 inference methods.
 library(ggplot2)
 library(dplyr)
 
-# 1. Extract Factor-Augmented (30 PCs) estimates & 95% HC1 CIs for target skills
+# 1. Extract Factor-Augmented estimates & 95% HC1 CIs for target skills
 fa_mat <- rob_res[target_skills, , drop = FALSE]
 fa_est <- as.numeric(fa_mat[, "Estimate"])
 fa_se  <- as.numeric(fa_mat[, "Std. Error"])
 z_crit <- qnorm(0.975)
 
+fa_label <- paste0("Factor-Augmented (", r_opt, " PCs)")
+fa_label <- paste0("Factor-Augmented (", r_opt, " PCs)")
+
 fa_df <- data.frame(
-  raw_skill  = rownames(fa_mat),
-  Method     = "Factor-Augmented (30 PCs)",
-  Est        = fa_est,
-  Low        = fa_est - z_crit * fa_se,
-  High       = fa_est + z_crit * fa_se,
+  raw_skill = rownames(fa_mat),
+  Method    = fa_label,
+  Est       = fa_est,
+  Low       = fa_est - z_crit * fa_se,
+  High      = fa_est + z_crit * fa_se,
   stringsAsFactors = FALSE
 )
 
-# 2. Stack PDS, DSL, and Factor-Augmented results into one plotting frame
 plot_3way <- bind_rows(
   data.frame(raw_skill = pds_df$raw_skill, Method = "Post-Double-Selection (PDS)",
              Est = pds_df$PDS_Est, Low = pds_df$PDS_CI_Low, High = pds_df$PDS_CI_High),
@@ -1256,7 +1267,7 @@ plot_3way <- bind_rows(
     Method = factor(Method, levels = c(
       "Post-Double-Selection (PDS)",
       "Desparsified Lasso (DSL)",
-      "Factor-Augmented (30 PCs)"
+      fa_label
     ))
   )
 
@@ -1274,10 +1285,9 @@ p_inf_3way <- ggplot(plot_3way, aes(x = Est, y = Skill, color = Method)) +
   geom_errorbar(aes(xmin = Low, xmax = High), orientation = "y",
                 width = 0.25, linewidth = 0.65, position = position_dodge(width = 0.6)) +
   geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
-  scale_color_manual(values = c(
-    "Post-Double-Selection (PDS)" = "#1B4F72",
-    "Desparsified Lasso (DSL)"    = "#C0392B",
-    "Factor-Augmented (30 PCs)"   = "#D4AC0D"
+  scale_color_manual(values = setNames(
+    c("#1B4F72", "#C0392B", "#D4AC0D"),
+    c("Post-Double-Selection (PDS)", "Desparsified Lasso (DSL)", fa_label)
   )) +
   labs(
     title    = "High-Dimensional Skill Wage Premia Across Inference Methods",
