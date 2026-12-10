@@ -148,7 +148,10 @@ ggplot(vocab_curve, aes(x = min_docfreq * 100, y = n_features)) +
     y        = "Number of Retained Text Features (p)"
   ) +
   theme_minimal(base_size = 11) +
-  theme(plot.title = element_text(face = "bold"))
+  theme(plot.title = element_text(face = "bold"), plot.background = element_rect(fill = "#F5F7FA"), panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+  
+# Add right after your ggplot(vocab_curve, ...) block on p. 5:
+ggsave("vocab_cutoff_curve.png", width = 7.5, height = 4.8, dpi = 300, bg = "#F5F7FA")
 ```
 
 Create the training and testing DFM. 
@@ -365,6 +368,8 @@ pred_pls_cv <- predict(fit_pls_cv, newdata = cbind(ols_df_te, as.data.frame(pls_
 
 ```
 
+
+
 # Hybrid Methods
 
 ```{r}
@@ -416,7 +421,162 @@ abline(v = r_opt, col = "red", lty = 2, lwd = 1.5)
 
 par(mfrow = c(1, 1))
 
+library(ggplot2)
+library(patchwork)
+
+p_scree_marg <- ggplot(scree_df, aes(x = PC, y = PVE)) +
+  geom_line(color = "#1B4F72", linewidth = 0.8) +
+  geom_point(color = "#1B4F72", size = 1.8) +
+  geom_vline(xintercept = r_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(title = "Scree Plot (Marginal PVE)", x = "Principal Component (k)",
+       y = "Proportion of Variance Explained (%)") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"), plot.background = element_rect(fill = "#F5F7FA"), panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+p_scree_cum <- ggplot(scree_df, aes(x = PC, y = Cum_PVE)) +
+  geom_line(color = "#2E86C1", linewidth = 0.8) +
+  geom_point(color = "#2E86C1", size = 1.8) +
+  geom_vline(xintercept = r_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(title = "Cumulative Variance Explained", x = "Principal Component (k)",
+       y = "Cumulative PVE (%)") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"), plot.background = element_rect(fill = "#F5F7FA"), panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+p_scree <- p_scree_marg | p_scree_cum
+print(p_scree)
+ggsave("pca_scree_plot.png", plot = p_scree, width = 9.5, height = 4.2, dpi = 300, bg = "#F5F7FA")
+
 ```
+
+Compare IC2 r to Scree r.
+
+```{r}
+# --- Robustness Check: Scree-Plot Choice (r = 5) vs. Bai & Ng IC2 (r = 39) ---
+r_scree <- 5
+
+fa5_tr   <- cbind(ols_df_tr, as.data.frame(F_tr[, 1:r_scree]))
+fa5_te   <- cbind(ols_df_te, as.data.frame(F_te[, 1:r_scree]))
+fit_fa5  <- lm(y_tr ~ ., data = fa5_tr)
+pred_fa5 <- predict(fit_fa5, newdata = fa5_te)
+
+# Helper for MSPE and Out-of-Sample R^2
+calc_metrics <- function(pred, actual) {
+  mspe <- mean((pred - actual)^2)
+  r2   <- 1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2)
+  c(MSPE = mspe, OOS_R2 = r2)
+}
+
+# 1. Side-by-side performance table (IC2 vs. Scree 5)
+pca_comp <- rbind(
+  Factor_PCA_IC2_39   = c(calc_metrics(pred_fa,  y_te), Cum_PVE_Pct = cum_pve[r_opt]),
+  Factor_PCA_Scree_5  = c(calc_metrics(pred_fa5, y_te), Cum_PVE_Pct = cum_pve[r_scree])
+)
+print(round(pca_comp, 4))
+
+# 2. Paired t-test on test squared errors (IC2 minus Scree-5)
+# Negative MSPE_Diff means IC2 (39 factors) has lower prediction error
+diff_e2 <- (y_te - pred_fa)^2 - (y_te - pred_fa5)^2
+tt_pca  <- t.test(diff_e2)
+
+cat(sprintf(
+  "\nPaired t-test (IC2 r=%d vs. Scree r=%d): MSPE Diff = %.5f, t = %.3f, p = %.3e\n",
+  r_opt, r_scree, mean(diff_e2), as.numeric(tt_pca$statistic), tt_pca$p.value
+))
+```
+
+Visual comparison for the two r values.
+
+```{r fig.width=9.5, fig.height=4.6}
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+
+# 1. Build plotting data frame from your pca_comp matrix
+pca_plot_df <- data.frame(
+  Model = c(
+    sprintf("Factor PCA (IC2, r = %d)\n[%.2f%% Text PVE]",   r_opt,   cum_pve[r_opt]),
+    sprintf("Factor PCA (Scree, r = %d)\n[%.2f%% Text PVE]", r_scree, cum_pve[r_scree])
+  ),
+  MSPE   = as.numeric(pca_comp[, "MSPE"]),
+  OOS_R2 = as.numeric(pca_comp[, "OOS_R2"]) * 100,
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Model    = factor(Model, levels = Model),
+    is_best  = MSPE == min(MSPE),
+    mspe_lab = ifelse(is_best, sprintf("%.4f (Best)", MSPE), sprintf("%.4f", MSPE)),
+    r2_lab   = sprintf("%.2f%%", OOS_R2)
+  )
+
+pca_pal <- c("TRUE" = "#1B4F72", "FALSE" = "#D4AC0D")
+
+# 2. Panel A: Out-of-Sample MSPE (Lower is Better)
+p_pca_mspe <- ggplot(pca_plot_df, aes(x = Model, y = MSPE, fill = as.character(is_best))) +
+  geom_col(width = 0.45, show.legend = FALSE) +
+  geom_text(aes(label = mspe_lab, fontface = ifelse(is_best, "bold", "plain")),
+            vjust = -0.5, size = 3.5, color = "#2C3E50") +
+  scale_fill_manual(values = pca_pal) +
+  scale_y_continuous(limits = c(0, max(pca_plot_df$MSPE) * 1.18), expand = c(0, 0)) +
+  labs(
+    title = "Out-of-Sample Prediction Error (MSPE)",
+    x     = NULL,
+    y     = "Test MSPE (Lower is Better)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11, hjust = 0.5),
+    axis.text.x        = element_text(color = "black", size = 9.5),
+    plot.margin        = margin(8, 12, 8, 8), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  )
+
+# 3. Panel B: Out-of-Sample R^2 (Higher is Better)
+p_pca_r2 <- ggplot(pca_plot_df, aes(x = Model, y = OOS_R2, fill = as.character(is_best))) +
+  geom_col(width = 0.45, show.legend = FALSE) +
+  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
+            vjust = -0.5, size = 3.5, color = "#2C3E50") +
+  scale_fill_manual(values = pca_pal) +
+  scale_y_continuous(limits = c(0, max(pca_plot_df$OOS_R2) * 1.18), expand = c(0, 0)) +
+  labs(
+    title = "Out-of-Sample Variance Explained (R²)",
+    x     = NULL,
+    y     = "Out-of-Sample R² % (Higher is Better)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11, hjust = 0.5),
+    axis.text.x        = element_text(color = "black", size = 9.5),
+    plot.margin        = margin(8, 8, 8, 12), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  )
+
+# 4. Combine side-by-side and export
+p_pca_comp <- (p_pca_mspe | p_pca_r2) +
+  plot_annotation(
+    title    = "Factor Selection Robustness: Bai & Ng (IC2) vs. Scree-Plot Elbow",
+    subtitle = sprintf(
+      "20%% Held-Out Test Set | Paired t-test on Squared Errors: Diff = %.4f, t = %.2f, p = %.2e",
+      mean(diff_e2), as.numeric(tt_pca$statistic), tt_pca$p.value
+    ),
+    theme = theme(
+      plot.title    = element_text(face = "bold", size = 13, color = "#1B365D", hjust = 0.5),
+      plot.subtitle = element_text(size = 9.5, color = "#5A6772", hjust = 0.5), 
+      plot.background = element_rect(fill = "#F5F7FA"), 
+      panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+    )
+  )
+
+print(p_pca_comp)
+ggsave("pca_ic2_vs_scree5.png", plot = p_pca_comp, width = 9.5, height = 4.6, dpi = 300, bg = "#F5F7FA")
+```
+
+
 IC shows same behaviour as $g_2(p, n) > g_1(p, n) > g_3(p, n)$, makes sense.
 
 The performance table.
@@ -458,6 +618,26 @@ plot(m_grid, mean_cv_mspe, type = "b", pch = 19,
      main = paste0("PLS Cross-Validation Error (Optimal M = ", m_opt, ")"))
 abline(v = m_opt, col = "red", lty = 2)
 ```
+
+```{r}
+pls_cv_df <- data.frame(M = m_grid, CV_MSPE = mean_cv_mspe)
+
+p_pls_cv <- ggplot(pls_cv_df, aes(x = M, y = CV_MSPE)) +
+  geom_line(color = "#1B4F72", linewidth = 0.9) +
+  geom_point(color = "#1B4F72", size = 2.4) +
+  geom_vline(xintercept = m_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(
+    title = paste0("PLS Cross-Validation Error (Optimal M = ", m_opt, ")"),
+    x     = "Number of PLS Components (M)",
+    y     = "5-Fold CV MSPE"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"), plot.background = element_rect(fill = "#F5F7FA"), panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+print(p_pls_cv)
+ggsave("pls_cv_error.png", plot = p_pls_cv, width = 7.5, height = 4.8, dpi = 300, bg = "#F5F7FA")
+```
+
 
 ```{r}
 # 1. Count non-zero text coefficients (excluding intercept and controls)
@@ -557,6 +737,7 @@ weird_toks <- vocab[grepl("^[0-9]|[^a-z_]|__|amp|nbsp|http|www", vocab)]
 cat("\nPotentially malformed / HTML tokens:", length(weird_toks), "\n")
 print(head(weird_toks, 40))
 ```
+
 Check PC1 and PC2
 
 ```{r}
@@ -847,7 +1028,9 @@ p_pds_dsl <- ggplot(plot_comp, aes(x = Est, y = reorder(Skill, Est), color = Met
     color    = NULL
   ) +
   theme_minimal(base_size = 11) +
-  theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+  theme(legend.position = "bottom", plot.title = element_text(face = "bold"), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
 
 print(p_pds_dsl)
 ggsave("pds_vs_dsl_comparison.png", plot = p_pds_dsl, width = 8, height = 5.5, dpi = 300)
@@ -1016,6 +1199,277 @@ for (b in head(top_br, 10)) {
 }
 ```
 
+Visualise clusters.
+
+```{r}
+library(ggplot2)
+
+# 1. Select the top 6 active fused branches at lambda.1se (3 neg, 3 pos) + 1 zeroed branch
+neg_br  <- active_br[gamma_hat[active_br] < 0]
+pos_br  <- active_br[gamma_hat[active_br] > 0]
+zero_br <- which(gamma_hat == 0 & seq_along(gamma_hat) > p_full_text & lengths(tree_obj$desc) == 2)
+
+sel_neg <- neg_br[order(gamma_hat[neg_br])][1:3]                  # 3 strongest negative
+sel_pos <- pos_br[order(gamma_hat[pos_br], decreasing = TRUE)][1:3] # 3 strongest positive
+sel_br  <- c(sel_neg, zero_br[1], rev(sel_pos))
+
+# Build cluster metadata dynamically from cv_tree_agg & tree_obj
+clusters <- lapply(sel_br, function(b) {
+  g <- gamma_hat[b]
+  list(
+    words = colnames(X_text_tr)[tree_obj$desc[[b]]],
+    gamma = g,
+    type  = ifelse(g > 0, "pos", ifelse(g < 0, "neg", "zero")),
+    label = ifelse(g == 0, "γ = 0", sprintf("γ = %+.4f", g))
+  )
+})
+
+# 2. Compute x/y coordinates for leaves, internal merges, and cluster boxes
+leaf_step   <- 0.90
+cluster_gap <- 1.05
+y_leaf      <- 1.05
+x_cursor    <- 0
+
+edges_df <- data.frame()
+nodes_df <- data.frame()
+leaves_df <- data.frame()
+boxes_df <- data.frame()
+
+for (i in seq_along(clusters)) {
+  cl <- clusters[[i]]
+  n  <- length(cl$words)
+  xs <- x_cursor + (seq_len(n) - 1) * leaf_step
+  cx <- mean(xs)
+  h  <- ifelse(n >= 4, 2.75, ifelse(n == 3, 2.55, 2.40))
+  if (cl$type == "zero") h <- 2.35
+  clusters[[i]]$cx <- cx
+  clusters[[i]]$h  <- h
+  x_cursor <- max(xs) + leaf_step + cluster_gap
+
+  # Shaded cluster box
+  boxes_df <- rbind(boxes_df, data.frame(
+    xmin = min(xs) - 0.42, xmax = max(xs) + 0.42,
+    ymin = y_leaf - 0.22,  ymax = h + 0.25,
+    cx = cx, h = h, type = cl$type, label = cl$label
+  ))
+
+  # Leaf nodes
+  leaves_df <- rbind(leaves_df, data.frame(
+    x = xs, y = y_leaf, word = cl$words, type = cl$type
+  ))
+
+  # Internal edges (binary sub-merges for n = 3 or 4; direct fan otherwise)
+  if (n == 3) {
+    mx <- mean(xs[1:2]); my <- 1.78
+    edges_df <- rbind(edges_df, data.frame(
+      x = c(cx, cx, mx, mx), y = c(h, h, my, my),
+      xend = c(mx, xs[3], xs[1], xs[2]), yend = c(my, y_leaf, y_leaf, y_leaf),
+      type = cl$type
+    ))
+    nodes_df <- rbind(nodes_df, data.frame(x = mx, y = my, type = cl$type, role = "sub"))
+  } else if (n == 4) {
+    m1 <- mean(xs[1:2]); m2 <- mean(xs[3:4]); my <- 1.85
+    edges_df <- rbind(edges_df, data.frame(
+      x = c(cx, cx, m1, m1, m2, m2), y = c(h, h, my, my, my, my),
+      xend = c(m1, m2, xs[1], xs[2], xs[3], xs[4]),
+      yend = c(my, my, y_leaf, y_leaf, y_leaf, y_leaf),
+      type = cl$type
+    ))
+    nodes_df <- rbind(nodes_df, data.frame(x = c(m1, m2), y = c(my, my), type = cl$type, role = "sub"))
+  } else {
+    edges_df <- rbind(edges_df, data.frame(
+      x = rep(cx, n), y = rep(h, n), xend = xs, yend = rep(y_leaf, n), type = cl$type
+    ))
+  }
+  nodes_df <- rbind(nodes_df, data.frame(x = cx, y = h, type = cl$type, role = "apex"))
+}
+
+# 3. Upper inactive hierarchy connecting the 7 clusters to the tree root
+cxs <- sapply(clusters, `[[`, "cx")
+hs  <- sapply(clusters, `[[`, "h")
+
+x_sub_L  <- mean(cxs[1:2]); y_sub_L <- 3.70
+x_mid_L  <- mean(c(x_sub_L, cxs[3])); y_mid_L <- 4.60
+x_sub_R  <- mean(cxs[6:7]); y_sub_R <- 3.70
+x_mid_R  <- mean(c(cxs[5], x_sub_R)); y_mid_R <- 4.45
+x_mid_CR <- mean(c(cxs[4], x_mid_R)); y_mid_CR <- 4.90
+x_root   <- mean(c(x_mid_L, x_mid_CR)); y_root <- 5.65
+
+upper_edges <- data.frame(
+  x    = c(x_root, x_root, x_mid_L, x_mid_L, x_sub_L, x_sub_L,
+           x_mid_CR, x_mid_CR, x_mid_R, x_mid_R, x_sub_R, x_sub_R),
+  y    = c(y_root, y_root, y_mid_L, y_mid_L, y_sub_L, y_sub_L,
+           y_mid_CR, y_mid_CR, y_mid_R, y_mid_R, y_sub_R, y_sub_R),
+  xend = c(x_mid_L, x_mid_CR, x_sub_L, cxs[3], cxs[1], cxs[2],
+           cxs[4], x_mid_R, cxs[5], x_sub_R, cxs[6], cxs[7]),
+  yend = c(y_mid_L, y_mid_CR, y_sub_L, hs[3], hs[1], hs[2],
+           hs[4], y_mid_R, hs[5], y_sub_R, hs[6], hs[7])
+)
+
+upper_nodes <- data.frame(
+  x = c(x_root, x_mid_L, x_sub_L, x_mid_CR, x_mid_R, x_sub_R),
+  y = c(y_root, y_mid_L, y_sub_L, y_mid_CR, y_mid_R, y_sub_R)
+)
+
+# 4. Plot in Yan & Bien (2021) style
+col_dark  <- c(pos = "#1B4F72", neg = "#C0392B", zero = "#7F8C8D")
+col_light <- c(pos = "#EBF5FB", neg = "#FDEDEC", zero = "#F4F6F7")
+
+p_tree <- ggplot() +
+  # Shaded cluster boxes
+  geom_rect(data = boxes_df,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
+                fill = type, color = type, linetype = type),
+            linewidth = 0.7, alpha = 0.85, show.legend = FALSE) +
+  # Dashed upper inactive tree
+  geom_segment(data = upper_edges,
+               aes(x = x, y = y, xend = xend, yend = yend),
+               color = "#B2BABB", linewidth = 0.7, linetype = "dashed") +
+  geom_point(data = upper_nodes, aes(x = x, y = y),
+             shape = 21, size = 3.2, fill = "white", color = "#7F8C8D", stroke = 0.9) +
+  # Active & pruned subtree edges
+  geom_segment(data = edges_df,
+               aes(x = x, y = y, xend = xend, yend = yend, color = type, linetype = type),
+               linewidth = 0.95, show.legend = FALSE) +
+  # Internal sub-merge nodes (hollow) & apex nodes (filled for active)
+  geom_point(data = subset(nodes_df, role == "sub"),
+             aes(x = x, y = y, color = type),
+             shape = 21, size = 2.4, fill = "white", stroke = 0.9, show.legend = FALSE) +
+  geom_point(data = subset(nodes_df, role == "apex"),
+             aes(x = x, y = y, color = type,
+                 fill = ifelse(type == "zero", "white", col_dark[type])),
+             shape = 21, size = 4.5, stroke = 1.1) +
+  # Leaf circles & rotated monospace word labels
+  geom_point(data = leaves_df,
+             aes(x = x, y = y, color = type,
+                 fill = ifelse(type == "zero", "white", col_dark[type])),
+             shape = 21, size = 2.3, stroke = 0.8, show.legend = FALSE) +
+  geom_text(data = leaves_df,
+            aes(x = x + 0.08, y = y_leaf - 0.34, label = word, color = type),
+            angle = 38, hjust = 1, vjust = 1, family = "mono",
+            size = 2.9, fontface = "bold", show.legend = FALSE) +
+  # Gamma pill badges above each cluster
+  geom_label(data = boxes_df,
+             aes(x = cx, y = h + 0.42, label = label, fill = type),
+             color = "black",
+             size = 3.0, fontface = "bold", label.size = 0.3, show.legend = FALSE) +
+  # Root annotation
+  annotate("text", x = x_root, y = y_root + 0.28,
+           label = "Root of Full 6,417-Term Hierarchical Clustering Tree (Average Linkage, Correlation Distance)",
+           fontface = "bold", size = 3.4, color = "#1B365D") +
+  annotate("label", x = x_root, y = y_root - 0.40,
+           label = "Upper branches zeroed out (γ = 0) or capped (> 50 terms)",
+           fontface = "italic", size = 2.9, color = "#5D6D7E", fill = "white", label.size = 0.25) +
+  scale_color_manual(
+    values = col_dark,
+    labels = c(pos = "Active Branch (γ > 0)", neg = "Active Branch (γ < 0)", zero = "Zeroed Node (γ = 0)"),
+    name   = NULL
+  ) +
+  scale_fill_manual(values = c(col_light, col_dark, white = "white"), guide = "none") +
+  scale_linetype_manual(values = c(pos = "solid", neg = "solid", zero = "dotted"), guide = "none") +
+  coord_cartesian(ylim = c(-0.65, 6.20), clip = "off") +
+  labs(
+    title    = "Tree-Guided Aggregation: Representative Fused Skill & Job-Posting Clusters",
+    subtitle = paste0("Top Active Branches at lambda.1se (", length(active_br),
+                      " Total Active Fused Branches; Yan & Bien, 2021 Reparameterization Z = XA)")
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    plot.title      = element_text(face = "bold", size = 13, color = "#1B365D", hjust = 0.5),
+    plot.subtitle   = element_text(size = 9.5, color = "#566573", hjust = 0.5, margin = margin(b = 8)),
+    plot.margin     = margin(12, 18, 12, 18), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  )
+
+print(p_tree)
+ggsave("tree_guided_clusters.png", plot = p_tree, width = 13, height = 6.8, dpi = 300, bg = "#F5F7FA")
+```
+```{r fig.width=9.5, fig.height=5.4}
+library(ggplot2)
+library(dplyr)
+
+# Extract Top 10 active fused branches by |gamma| at lambda.1se
+top10_idx <- head(active_br[order(abs(gamma_hat[active_br]), decreasing = TRUE)], 10)
+
+cluster_df <- do.call(rbind, lapply(top10_idx, function(b) {
+  w <- colnames(X_text_tr)[tree_obj$desc[[b]]]
+  data.frame(
+    gamma = gamma_hat[b],
+    size  = length(w),
+    # Replace the old label line with this one:
+    label = paste0(stringr::str_wrap(paste(w, collapse = ", "), width = 26), " (k=", length(w), ")"),
+    sign  = ifelse(gamma_hat[b] > 0, "Positive Wage Cluster", "Negative Wage Cluster"),
+    stringsAsFactors = FALSE
+  )
+})) %>%
+  mutate(label = reorder(label, gamma))
+
+p_clusters <- ggplot(cluster_df, aes(x = gamma, y = label, color = sign)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey45", linewidth = 0.6) +
+  geom_segment(aes(x = 0, xend = gamma, y = label, yend = label), linewidth = 1.0) +
+  geom_point(aes(size = size)) +
+  geom_text(aes(label = sprintf("%+.4f", gamma),
+                hjust = ifelse(gamma > 0, -0.25, 1.25)),
+            size = 3.1, fontface = "bold", show.legend = FALSE) +
+  scale_color_manual(
+    values = c("Positive Wage Cluster" = "#1B4F72",
+               "Negative Wage Cluster" = "#C0392B"),
+    name = NULL
+  ) +
+  scale_size_continuous(range = c(3, 5.5), breaks = c(2, 3, 4), name = "Words Fused (k)") +
+  # 1. Widen x-axis limits so +0.0192 and -0.0360 never clip
+  scale_x_continuous(limits = c(min(cluster_df$gamma) * 1.38, max(cluster_df$gamma) * 1.70)) +
+  labs(
+    title    = "Top 10 Active Fused Word Clusters (Tree-Guided Aggregation)",
+    subtitle = paste0("Estimated Branch Coefficients at lambda.1se (", length(active_br),
+                      " Total Active Fused Branches; Yan & Bien, 2021)"),
+    x        = "Estimated Branch Coefficient (γ)",
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    # 2. Align title & subtitle to the full figure left edge (not the panel)
+    plot.title.position = "plot",
+    plot.title          = element_text(face = "bold", color = "#1B365D", size = 12.5),
+    plot.subtitle       = element_text(size = 9.5, color = "#566573"),
+    # 3. Stack the two legends cleanly and center them across the full plot
+    legend.position     = "bottom",
+    legend.box          = "vertical",
+    legend.box.just     = "center",
+    legend.margin       = margin(t = 2, b = 2),
+    panel.grid.major.y  = element_blank(),
+    panel.grid.minor    = element_blank(),
+    axis.text.y         = element_text(family = "mono", color = "#1C2833", size = 9.0),
+    plot.margin         = margin(10, 15, 10, 10), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  )
+
+print(p_clusters)
+ggsave("tree_clusters_lollipop.png", plot = p_clusters, width = 9.5, height = 5.2, dpi = 300, bg = "#F5F7FA")
+```
+Number of inactive clusters.
+
+```{r}
+# Drop right after your active_br line (at lambda.1se)
+total_candidate_br <- length(gamma_hat) - p_full_text
+inactive_br        <- which(gamma_hat == 0 & seq_along(gamma_hat) > p_full_text)
+capped_br          <- (p_full_text - 1) - total_candidate_br  # > 50 words, excluded before Lasso
+
+cat(sprintf(
+  "Total internal tree nodes:     %d\n  - Capped (> 50 words):       %d\n  - Candidate clusters (<=50): %d\n      * Active (gamma != 0):   %d (%.1f%%)\n      * Inactive (gamma = 0):  %d (%.1f%%)\n",
+  p_full_text - 1,
+  capped_br,
+  total_candidate_br,
+  length(active_br),   100 * length(active_br)   / total_candidate_br,
+  length(inactive_br), 100 * length(inactive_br) / total_candidate_br
+))
+```
+
+
+
 Final predicitons:
 
 ```{r}
@@ -1053,132 +1507,6 @@ print(dm_table, row.names = FALSE)
 ```
 
 Visual comparison.
-
-```{r}
-perf_df_no_hyb <- perf_df %>%
-  filter(!raw_name %in% c("Hybrid_FA_Lasso", "Hybrid_FA_ENet")) %>%
-  mutate(
-    # Re-order and re-flag best model on the filtered subset
-    Model    = reorder(Model, -MSPE),
-    is_best  = MSPE == min(MSPE),
-    mspe_lab = ifelse(is_best, sprintf("%.4f (Best)", MSPE), sprintf("%.4f", MSPE))
-  )
-```
-
-```{r}
-# Standalone MSPE plot (no hybrids)
-p_mspe_no_hyb <- ggplot(perf_df_no_hyb, aes(x = MSPE, y = Model, fill = Family)) +
-  geom_vline(xintercept = ols_mspe, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
-  geom_col(width = 0.65) +
-  geom_text(aes(label = mspe_lab, fontface = ifelse(is_best, "bold", "plain")),
-            hjust = -0.1, size = 3.2, color = "#2C3E50") +
-  annotate("label", x = ols_mspe, y = nrow(perf_df_no_hyb) + 0.85,
-           label = sprintf("Full OLS (%.4f)", ols_mspe),
-           size = 2.8, fontface = "bold", color = "#C0392B",
-           fill = "#FDEDEC", linewidth = 0.25) +
-  scale_fill_manual(values = pal, drop = TRUE) +
-  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$MSPE) * 1.25), expand = c(0, 0)) +
-  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
-  labs(
-    title = "Out-of-Sample Prediction Error (MSPE)",
-    x     = "Test MSPE (Lower is Better)",
-    y     = NULL,
-    fill  = NULL
-  ) +
-  theme_minimal(base_size = 11) +
-  theme(
-    legend.position    = "bottom",
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor   = element_blank(),
-    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
-    axis.text.y        = element_text(color = "black", size = 10)
-  ) +
-  guides(fill = guide_legend(nrow = 1))
-
-print(p_mspe_no_hyb)
-ggsave("mspe_no_hybrids.png", plot = p_mspe_no_hyb, width = 8, height = 5.2, dpi = 300)
-
-# Standalone Out-of-Sample R^2 plot (Excluding Hybrids)
-p_r2_standalone <- ggplot(perf_df_no_hyb, aes(x = OOS_R2, y = Model, fill = Family)) +
-  geom_vline(xintercept = ols_r2, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
-  geom_col(width = 0.65) +
-  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
-            hjust = -0.12, size = 3.2, color = "#2C3E50") +
-  annotate("label", x = ols_r2, y = nrow(perf_df_no_hyb) + 0.85,
-           label = sprintf("Full OLS (%.2f%%)", ols_r2),
-           size = 2.8, fontface = "bold", color = "#C0392B",
-           fill = "#FDEDEC", linewidth = 0.25) +
-  scale_fill_manual(values = pal, drop = TRUE) +
-  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$OOS_R2) * 1.22), expand = c(0, 0)) +
-  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
-  labs(
-    title = "Out-of-Sample Variance Explained (R²)",
-    x     = "Out-of-Sample R² % (Higher is Better)",
-    y     = NULL,
-    fill  = NULL
-  ) +
-  theme_minimal(base_size = 11) +
-  theme(
-    legend.position    = "bottom",
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor   = element_blank(),
-    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
-    axis.text.y        = element_text(color = "black", size = 10)
-  ) +
-  guides(fill = guide_legend(nrow = 1))
-
-print(p_r2_standalone)
-ggsave("r2_no_hybrids.png", plot = p_r2_standalone, width = 8, height = 5.2, dpi = 300)
-
-# Panel B: Out-of-Sample R^2 (Excluding Hybrids)
-p_r2_no_hyb <- ggplot(perf_df_no_hyb, aes(x = OOS_R2, y = Model, fill = Family)) +
-  geom_vline(xintercept = ols_r2, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
-  geom_col(width = 0.65) +
-  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
-            hjust = -0.12, size = 3.2, color = "#2C3E50") +
-  annotate("label", x = ols_r2, y = nrow(perf_df_no_hyb) + 0.85,
-           label = sprintf("Full OLS (%.2f%%)", ols_r2),
-           size = 2.8, fontface = "bold", color = "#C0392B",
-           fill = "#FDEDEC", linewidth = 0.25) +
-  scale_fill_manual(values = pal, drop = TRUE) +
-  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$OOS_R2) * 1.22), expand = c(0, 0)) +
-  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
-  labs(
-    title = "Out-of-Sample Variance Explained (R²)",
-    x     = "Out-of-Sample R² % (Higher is Better)",
-    y     = NULL,
-    fill  = NULL
-  ) +
-  theme_minimal(base_size = 11) +
-  theme(
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor   = element_blank(),
-    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
-    axis.text.y        = element_blank(),
-    plot.margin        = margin(5, 10, 5, 10)
-  )
-
-# Combine both panels with a single shared legend at the bottom
-p_horse_race_no_hyb <- (p_mspe_no_hyb | p_r2_no_hyb) +
-  plot_layout(guides = "collect") +
-  plot_annotation(
-    title    = "Model Performance Comparison: Predicting US Log Annual Wages",
-    subtitle = paste0("20% Held-Out Test Set (N = ", format(nrow(jobs), big.mark = ","),
-                      " US LinkedIn Postings; p_text = ", format(p_text, big.mark = ","),
-                      " TF-IDF Features + Controls)"),
-    theme    = theme(
-      legend.position = "bottom",
-      plot.title      = element_text(face = "bold", size = 13.5, color = "#1B365D", hjust = 0.5),
-      plot.subtitle   = element_text(size = 10, color = "#5A6772", hjust = 0.5)
-    )
-  ) & guides(fill = guide_legend(nrow = 1))
-
-print(p_horse_race_no_hyb)
-ggsave("model_performance_no_hybrids.png", plot = p_horse_race_no_hyb,
-       width = 12, height = 5.4, dpi = 300)
-```
-
-
 
 ```{r, fig.width=12, fig.height=5.8}
 # install.packages("patchwork") # run once if not installed
@@ -1435,4 +1763,137 @@ print(p_inf_3way)
 ggsave("inference_3way_comparison.png", plot = p_inf_3way, width = 8.5, height = 6, dpi = 300)
 ```
 
+Without Hybrid.
+
+```{r}
+perf_df_no_hyb <- perf_df %>%
+  filter(!raw_name %in% c("Hybrid_FA_Lasso", "Hybrid_FA_ENet")) %>%
+  mutate(
+    # Re-order and re-flag best model on the filtered subset
+    Model    = reorder(Model, -MSPE),
+    is_best  = MSPE == min(MSPE),
+    mspe_lab = ifelse(is_best, sprintf("%.4f (Best)", MSPE), sprintf("%.4f", MSPE))
+  )
+```
+
+```{r fig.width=12, fig.height=5.8}
+# Standalone MSPE plot (no hybrids)
+p_mspe_no_hyb <- ggplot(perf_df_no_hyb, aes(x = MSPE, y = Model, fill = Family)) +
+  geom_vline(xintercept = ols_mspe, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = mspe_lab, fontface = ifelse(is_best, "bold", "plain")),
+            hjust = -0.1, size = 3.2, color = "#2C3E50") +
+  annotate("label", x = ols_mspe, y = nrow(perf_df_no_hyb) + 0.85,
+           label = sprintf("Full OLS (%.4f)", ols_mspe),
+           size = 2.8, fontface = "bold", color = "#C0392B",
+           fill = "#FDEDEC", linewidth = 0.25) +
+  scale_fill_manual(values = pal, drop = TRUE) +
+  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$MSPE) * 1.25), expand = c(0, 0)) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
+  labs(
+    title = "Out-of-Sample Prediction Error (MSPE)",
+    x     = "Test MSPE (Lower is Better)",
+    y     = NULL,
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position    = "bottom",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
+    axis.text.y        = element_text(color = "black", size = 10), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  ) +
+  guides(fill = guide_legend(nrow = 1))
+
+print(p_mspe_no_hyb)
+ggsave("mspe_no_hybrids.png", plot = p_mspe_no_hyb, width = 8, height = 5.2, dpi = 300, bg = "#F5F7FA")
+
+# Standalone Out-of-Sample R^2 plot (Excluding Hybrids)
+p_r2_standalone <- ggplot(perf_df_no_hyb, aes(x = OOS_R2, y = Model, fill = Family)) +
+  geom_vline(xintercept = ols_r2, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
+            hjust = -0.12, size = 3.2, color = "#2C3E50") +
+  annotate("label", x = ols_r2, y = nrow(perf_df_no_hyb) + 0.85,
+           label = sprintf("Full OLS (%.2f%%)", ols_r2),
+           size = 2.8, fontface = "bold", color = "#C0392B",
+           fill = "#FDEDEC", linewidth = 0.25) +
+  scale_fill_manual(values = pal, drop = TRUE) +
+  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$OOS_R2) * 1.22), expand = c(0, 0)) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
+  labs(
+    title = "Out-of-Sample Variance Explained (R²)",
+    x     = "Out-of-Sample R² % (Higher is Better)",
+    y     = NULL,
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position    = "bottom",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
+    axis.text.y        = element_text(color = "black", size = 10), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  ) +
+  guides(fill = guide_legend(nrow = 1))
+
+print(p_r2_standalone)
+ggsave("r2_no_hybrids.png", plot = p_r2_standalone, width = 8, height = 5.2, dpi = 300, bg = "#F5F7FA")
+
+# Panel B: Out-of-Sample R^2 (Excluding Hybrids)
+p_r2_no_hyb <- ggplot(perf_df_no_hyb, aes(x = OOS_R2, y = Model, fill = Family)) +
+  geom_vline(xintercept = ols_r2, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
+            hjust = -0.12, size = 3.2, color = "#2C3E50") +
+  annotate("label", x = ols_r2, y = nrow(perf_df_no_hyb) + 0.85,
+           label = sprintf("Full OLS (%.2f%%)", ols_r2),
+           size = 2.8, fontface = "bold", color = "#C0392B",
+           fill = "#FDEDEC", linewidth = 0.25) +
+  scale_fill_manual(values = pal, drop = TRUE) +
+  scale_x_continuous(limits = c(0, max(perf_df_no_hyb$OOS_R2) * 1.22), expand = c(0, 0)) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
+  labs(
+    title = "Out-of-Sample Variance Explained (R²)",
+    x     = "Out-of-Sample R² % (Higher is Better)",
+    y     = NULL,
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor   = element_blank(),
+    plot.title         = element_text(face = "bold", color = "#1B365D", size = 11.5),
+    axis.text.y        = element_blank(),
+    plot.margin        = margin(5, 10, 5, 10), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+  )
+
+# Combine both panels with a single shared legend at the bottom
+p_horse_race_no_hyb <- (p_mspe_no_hyb | p_r2_no_hyb) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title    = "Model Performance Comparison: Predicting US Log Annual Wages",
+    subtitle = paste0("20% Held-Out Test Set (N = ", format(nrow(jobs), big.mark = ","),
+                      " US LinkedIn Postings; p_text = ", format(p_text, big.mark = ","),
+                      " TF-IDF Features + Controls)"),
+    theme    = theme(
+      legend.position = "bottom",
+      plot.title      = element_text(face = "bold", size = 13.5, color = "#1B365D", hjust = 0.5),
+      plot.subtitle   = element_text(size = 10, color = "#5A6772", hjust = 0.5), 
+    plot.background = element_rect(fill = "#F5F7FA"), 
+    panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+    )
+  ) & guides(fill = guide_legend(nrow = 1))
+
+print(p_horse_race_no_hyb)
+ggsave("model_performance_no_hybrids.png", plot = p_horse_race_no_hyb,
+       width = 12, height = 5.4, dpi = 300, bg = "#F5F7FA")
+```
 
