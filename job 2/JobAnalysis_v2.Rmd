@@ -1,0 +1,1523 @@
+---
+title: "JobAnalysis (v2: cleaned filter, fixes and robustness)"
+author: "Can"
+output: html_document
+---
+
+# Data Analysis for BDE Report
+
+This version includes the validity fixes (second leakage pass, common CV folds,
+standardised adaptive-Lasso weights, Holm-adjusted comparisons) and a robustness
+and inference section at the end (Part B). Expensive steps are cached to .rds
+files: delete them whenever you change the leakage lists.
+
+```{r libs}
+library(RKaggle)
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+kaggleData <- get_dataset("arshkon/linkedin-job-postings")
+```
+
+## Data Exploration
+
+```{r data}
+# Clean target variable (log annual USD base salary) and baseline controls
+N_sample <- 40000
+
+jobs <- kaggleData %>%
+  filter(
+    currency == "USD",
+    compensation_type == "BASE_SALARY",
+    pay_period %in% c("YEARLY", "HOURLY", "MONTHLY"),
+    !is.na(normalized_salary),
+    !is.na(description),
+    nchar(description) > 100,        # drop empty/stub ads
+    normalized_salary >= 20000,      # drops un-annualized hourly errors
+    normalized_salary <= 500000      # drops mis-multiplied scraping errors
+  ) %>%
+  mutate(
+    log_wage  = log(normalized_salary),
+    full_text = paste(title, description),
+    exp_level = replace_na(formatted_experience_level, "Not_Specified"),
+    work_type = replace_na(formatted_work_type, "Not_Specified"),
+    # FIX: correct whether remote_allowed contains 0s or only 1/NA
+    remote    = if_else(remote_allowed %in% 1, 1L, 0L),
+    state     = replace_na(str_extract(location, ",\\s*([A-Z]{2})$", group = 1), "Other")
+  ) %>%
+  # Remove duplicate postings (same title + description)
+  distinct(title, description, .keep_all = TRUE)
+
+set.seed(42)
+if (nrow(jobs) > N_sample) {
+  jobs <- slice_sample(jobs, n = N_sample)
+}
+cat("Working sample size N:", nrow(jobs), "\n")
+```
+
+Data checks (remote coding, disclosure shares, state = "Other", employer concentration).
+
+```{r data-checks}
+# (a) How is remote_allowed coded? (should be only 1 and NA)
+print(table(kaggleData$remote_allowed, useNA = "ifany"))
+
+# (b) Correct numbers for the "pay transparency" claim
+any_pay  <- !is.na(kaggleData$max_salary) | !is.na(kaggleData$med_salary) |
+            !is.na(kaggleData$min_salary) | !is.na(kaggleData$normalized_salary)
+base_pay <- any_pay & kaggleData$compensation_type %in% "BASE_SALARY"
+cat(sprintf(
+  "All postings: %d | any pay info: %.1f%% | base-salary info: %.1f%% | final analysis sample: %.1f%%\n",
+  nrow(kaggleData), 100 * mean(any_pay), 100 * mean(base_pay), 100 * nrow(jobs) / nrow(kaggleData)))
+
+# (c) Ads with state = "Other"
+cat(sprintf("state = 'Other': %d ads (%.1f%%)\n",
+            sum(jobs$state == "Other"), 100 * mean(jobs$state == "Other")))
+print(head(sort(table(jobs$location[jobs$state == "Other"]), decreasing = TRUE), 10))
+
+# (d) Employer concentration
+emp <- sort(table(jobs$company_id, useNA = "ifany"), decreasing = TRUE)
+cat(sprintf("Distinct employers: %d | top-10 employers' share of ads: %.1f%%\n",
+            length(emp), 100 * sum(head(emp, 10)) / nrow(jobs)))
+```
+
+```{r free-memory}
+rm(kaggleData)
+gc()
+```
+
+## Tokenisation (v1 = original filter, v2 = cleaned filter)
+
+```{r tokenise}
+library(quanteda)
+library(Matrix)
+
+# 1. Unigram leakage & non-skill boilerplate (wildcards match before stemming)
+leakage_words <- c(
+  # Salary / compensation leakage
+  "salary", "salaries", "pay", "paid", "compensation", "base", "bonus", "bonuses",
+  "usd", "dollar", "dollars", "hour", "hourly", "hr", "year", "years", "yearly", "yr",
+  "annum", "annual", "annually", "month", "monthly", "week", "weekly", "k",
+  "range", "rate", "rates", "ote", "commission", "commissions", "equity",
+  "stipend", "401k", "401", "benefits", "competitive", "doe",
+  # EEO / ADA legal boilerplate
+  "eeo", "discrimin*", "race", "religion", "citizenship", "opportun*", "unlaw*",
+  "accommod*", "disabl*", "protect*", "ancestri*", "equal*", "veteran*", "gender",
+  # Perks, schedules, and scraping/application noise
+  "dental", "vision", "medic*", "perk*", "discount*",
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "id", "resum*", "today", "readi*"
+)
+
+leak_words_v1 <- leakage_words                       # original list (sensitivity check)
+leak_words_v2 <- setdiff(leakage_words, "medic*")    # restore medical occupations; keep "years" removed
+
+# 2. Post-stemming filter: drop any unigram or bigram with a component equal to one of these stems
+leak_stems_v2 <- c(
+  # pay & compensation
+  "salari", "pay", "paid", "compens", "bonus", "commiss", "incent", "premium",
+  "overtim", "stipend", "wage", "gross", "est", "per", "diem", "differenti",
+  "reloc", "equiti", "base", "sign-on", "401k", "repay",
+  # EEO / legal boilerplate
+  "discrimin", "nondiscrimin", "disabl", "veteran", "equal", "opportun",
+  "sexual", "pregnanc", "marit", "creed", "religi",
+  # benefits
+  "vacat", "pto", "rsu",
+  "ancestri", "ethnic",
+  "guarante" # relation to guaranteed hours/pay
+)
+
+leak_phrases_v2 <- c(
+  # pay disclosure & portal fields
+  "may_differ", "pleas_reach", "job_schedul", "schedul_full", "schedul_full-tim",
+  "geograph_differenti", "transpar_nondiscrimin",
+  # EEO / ADA
+  "sexual_orient", "nation_origin", "genet_inform", "express_genet",
+  "without_reason", "reason_accommod", "partner_status", "militari_status", "status_militari",
+  # benefits & equity
+  "medic_insur", "health_insur", "restrict_stock", "stock_option",
+  # clock times
+  "00am", "00pm", "30am", "30pm",
+  "applic_geograph", # pay disclosure text 
+  "sex_nation", "ill_accid"
+)
+
+leak_regex_v2 <- paste(c(
+  "^insurance[a-z0-9]",
+  "^(life|pet|accid)_insur$",
+  "^insur_(coverag|plan|retir|short|short-term|life|health|employe|medic|option|addit|flexibl|program)$",
+  "^benefit_(program|plan|packag|offer|option|elig|inform)$",
+  "^(comprehens|generous)_(benefit|pto)$",
+  "^retir_(save|program)$",
+  "^loan_repay$", "^paycheck$", "^transpar_(statement|law)$"
+), collapse = "|")
+
+make_dfm <- function(texts, leak_words, leak_stems = character(0),
+                     leak_phrases = character(0), leak_regex = NULL,
+                     fix_apostrophes = FALSE) {
+  # Curly to straight apostrophes, so "you'll" etc. are caught by the stopword list
+  if (fix_apostrophes) {
+  texts <- stringi::stri_replace_all_regex(texts, "[\\u2018\\u2019]", "'")
+  texts <- gsub("([a-z])\\.([A-Z])", "\\1. \\2", texts)   # "skills.Strong" -> "skills. Strong"
+}
+  # padding = TRUE prevents non-adjacent words from forming artificial bigrams
+  toks <- tokens(texts, remove_punct = TRUE, remove_numbers = TRUE,
+                 remove_symbols = TRUE, remove_url = TRUE) %>%
+    tokens_tolower() %>%
+    tokens_remove(c(stopwords("en"), leak_words), padding = TRUE) %>%
+    tokens_select(min_nchar = 2, padding = TRUE) %>%
+    tokens_wordstem() %>%
+    tokens_ngrams(n = 1:2)
+  d <- dfm(toks) %>% dfm_remove(c("", "job_id", "job_detail", "job_shift", "resum_cover"))
+  if (length(leak_stems) || length(leak_phrases) || !is.null(leak_regex)) {
+    f     <- featnames(d)
+    first <- sub("_.*$", "", f)
+    last  <- sub("^.*_", "", f)
+    drop  <- first %in% leak_stems | last %in% leak_stems | f %in% leak_phrases
+    if (!is.null(leak_regex)) drop <- drop | grepl(leak_regex, f)
+    cat("Post-stem filter removed", sum(drop), "of", length(f), "features\n")
+    d <- d[, !drop]
+  }
+  d
+}
+
+dfm_raw_v1 <- make_dfm(jobs$full_text, leak_words_v1)        # replicates the original pipeline
+dfm_raw <- make_dfm(jobs$full_text, leak_words_v2, leak_stems_v2, leak_phrases_v2, leak_regex = leak_regex_v2, fix_apostrophes = TRUE)
+
+# 3. Train/test split BEFORE trimming & TF-IDF to prevent data leakage
+set.seed(42)
+train_idx <- sample(seq_len(nrow(jobs)), size = floor(0.8 * nrow(jobs)))
+```
+
+Check how many features would stay based on the min_docfreq chosen.
+
+```{r vocab-curve}
+library(ggplot2)
+
+dfm_tr_raw <- dfm_raw[train_idx, ]
+prop_freq  <- docfreq(dfm_tr_raw) / ndoc(dfm_tr_raw)
+
+cutoffs <- c(0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05)
+vocab_curve <- data.frame(
+  min_docfreq = cutoffs,
+  n_features  = sapply(cutoffs, function(c) sum(prop_freq >= c & prop_freq <= 0.80))
+)
+print(vocab_curve, row.names = FALSE)
+
+ggplot(vocab_curve, aes(x = min_docfreq * 100, y = n_features)) +
+  geom_line(color = "#1B4F72", linewidth = 0.9) +
+  geom_point(color = "#1B4F72", size = 2.4) +
+  geom_vline(xintercept = c(0.5, 1.0), linetype = "dashed", color = "#C0392B", linewidth = 0.6) +
+  annotate("text", x = 0.55, y = max(vocab_curve$n_features) * 0.92,
+           label = "0.5%", color = "#C0392B", hjust = 0, size = 3.3, fontface = "bold") +
+  annotate("text", x = 1.05, y = max(vocab_curve$n_features) * 0.82,
+           label = "1.0%", color = "#C0392B", hjust = 0, size = 3.3, fontface = "bold") +
+  labs(
+    title    = "Vocabulary Size vs. Minimum Document Frequency Cutoff",
+    subtitle = "Training Set Unigrams + Bigrams (max_docfreq fixed at 80%)",
+    x        = "Minimum Document Frequency (% of Job Postings)",
+    y        = "Number of Retained Text Features (p)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+ggsave("vocab_cutoff_curve.png", width = 7.5, height = 4.8, dpi = 300, bg = "#F5F7FA")
+rm(dfm_tr_raw); gc()
+```
+
+Create the training and testing DFM.
+
+```{r dfm}
+# Trim vocabulary strictly on TRAINING data
+dfm_tr <- dfm_trim(dfm_raw[train_idx, ], min_docfreq = 0.005, max_docfreq = 0.80, docfreq_type = "prop")
+dfm_te <- dfm_match(dfm_raw[-train_idx, ], features = featnames(dfm_tr))
+
+# IDF strictly on TRAINING data (base-10 log, matching quanteda::dfm_tfidf default)
+idf_tr <- log10(ndoc(dfm_tr) / docfreq(dfm_tr))
+
+X_text_tr <- as(dfm_tr, "dgCMatrix") %*% Diagonal(x = idf_tr)
+X_text_te <- as(dfm_te, "dgCMatrix") %*% Diagonal(x = idf_tr)
+colnames(X_text_tr) <- colnames(X_text_te) <- featnames(dfm_tr)
+
+# Binary 0/1 presence matrices (for PDS/DSL inference)
+dfm_all_matched <- dfm_match(dfm_raw, features = featnames(dfm_tr))
+X_text_bin <- dfm_weight(dfm_all_matched, scheme = "boolean") %>% as("dgCMatrix")
+X_text_bin_tr <- X_text_bin[train_idx, ]
+X_text_bin_te <- X_text_bin[-train_idx, ]
+
+# Sparse dummy matrix for controls (excluding intercept)
+X_ctrl <- sparse.model.matrix(~ exp_level + work_type + remote + state, data = jobs)[, -1]
+y <- jobs$log_wage
+
+X_tr <- cbind(X_ctrl[train_idx, ], X_text_tr)
+X_te <- cbind(X_ctrl[-train_idx, ], X_text_te)
+y_tr <- y[train_idx]
+y_te <- y[-train_idx]
+
+p_ctrl <- ncol(X_ctrl)
+p_text <- ncol(X_text_tr)
+cat("Untrimmed DTM features:", ncol(dfm_raw), "| Trimmed text p:", p_text,
+    "| Controls:", p_ctrl, "| Total p:", ncol(X_tr), "\n")
+```
+
+Leakage diagnostics.
+
+```{r leakage-audit}
+# Raw (unstemmed) tokens, used only for diagnostics
+toks_raw <- tokens(gsub("[\u2018\u2019]", "'", jobs$full_text),
+                   remove_punct = TRUE, remove_numbers = TRUE,
+                   remove_symbols = TRUE, remove_url = TRUE) %>% tokens_tolower()
+
+# (1) Why did "disabl" survive in v1? Which raw words stem to it, and does the glob remove them?
+ty  <- types(toks_raw)
+src <- ty[char_wordstem(ty, check_whitespace = FALSE) == "disabl"]
+cat("Raw words stemming to 'disabl':", head(src, 20), "\n")
+test_rm <- tokens_remove(toks_raw[1:2000], leakage_words)
+cat("'disabl*' types left after the original glob removal (first 2,000 ads):",
+    sum(grepl("^disabl", types(test_rm))), "\n")
+cat("'disabl' in cleaned training vocabulary?", "disabl" %in% featnames(dfm_tr), "\n")
+
+# (2) Show a word or phrase in its original context: use this to decide on leak_phrases_v2
+show_context <- function(pattern, n = 8, window = 6, sample_n = 5000) {
+  set.seed(1)
+  idx <- sample(ndoc(toks_raw), min(sample_n, ndoc(toks_raw)))
+  k <- kwic(toks_raw[idx], pattern = phrase(pattern), window = window)
+  print(head(as.data.frame(k)[, c("pre", "keyword", "post")], n))
+}
+show_context("may differ")
+show_context("good standing")
+show_context("job schedule")
+show_context("gross")
+show_context("est")
+show_context("geographic*")
+
+# (3) Surviving pay/benefit-like terms in the cleaned vocabulary (manual check).
+# "payabl" / "payrol" (accounts payable, payroll) are legitimate skills and should stay.
+pay_regex <- "pay|salar|bonus|wage|compens|incent|premium|overtim|stipend|gross|differenti|transpar|reloc|commiss|equiti|benefit|insur|pto|retir"
+vocab_now <- featnames(dfm_tr)
+sus <- vocab_now[grepl(pay_regex, vocab_now)]
+print(sort(docfreq(dfm_tr)[sus], decreasing = TRUE)[seq_len(min(60, length(sus)))])
+rm(test_rm, ty, src); gc()
+```
+
+# Penalised Regressions
+
+```{r penalised}
+library(glmnet)
+library(irlba)
+
+# Keep controls unpenalized (0), penalize text features (1)
+pf_base <- c(rep(0, p_ctrl), rep(1, p_text))
+
+# Common CV folds for ALL glmnet models (fair comparison)
+set.seed(42)
+foldid <- sample(rep(1:10, length.out = length(y_tr)))
+
+# --- 0. Baseline OLS (Controls only) ---
+ols_df_tr <- as.data.frame(as.matrix(X_ctrl[train_idx, ]))
+ols_df_te <- as.data.frame(as.matrix(X_ctrl[-train_idx, ]))
+fit_ols   <- lm(y_tr ~ ., data = ols_df_tr)
+pred_ols  <- predict(fit_ols, newdata = ols_df_te)
+
+# --- 0b. Full OLS (Unpenalized Controls + All Text Features) ---
+fit_full_ols  <- glmnet(X_tr, y_tr, alpha = 0, lambda = 0)
+pred_full_ols <- as.numeric(predict(fit_full_ols, newx = X_te))
+
+# --- 1. Penalized Regressions (glmnet standardizes internally) ---
+cv_ridge   <- cv.glmnet(X_tr, y_tr, alpha = 0,   penalty.factor = pf_base, foldid = foldid)
+cv_lasso   <- cv.glmnet(X_tr, y_tr, alpha = 1,   penalty.factor = pf_base, foldid = foldid)
+cv_elastic <- cv.glmnet(X_tr, y_tr, alpha = 0.5, penalty.factor = pf_base, foldid = foldid)
+
+# Adaptive Lasso: weights on the standardised scale (glmnet penalises beta_j * sd(x_j))
+sd_text      <- sqrt(pmax(0, Matrix::colMeans(X_text_tr^2) - Matrix::colMeans(X_text_tr)^2))
+ridge_text   <- as.numeric(coef(cv_ridge, s = "lambda.min"))[-1][(p_ctrl + 1):ncol(X_tr)]
+adapt_w_text <- 1 / (abs(ridge_text * sd_text) + 1e-7)
+pf_adapt     <- c(rep(0, p_ctrl), adapt_w_text)
+cv_adapt     <- cv.glmnet(X_tr, y_tr, alpha = 1, penalty.factor = pf_adapt, foldid = foldid)
+
+pred_ridge   <- as.numeric(predict(cv_ridge,   s = "lambda.min", newx = X_te))
+pred_lasso   <- as.numeric(predict(cv_lasso,   s = "lambda.min", newx = X_te))
+pred_elastic <- as.numeric(predict(cv_elastic, s = "lambda.min", newx = X_te))
+pred_adapt   <- as.numeric(predict(cv_adapt,   s = "lambda.min", newx = X_te))
+```
+
+# Factor Models
+
+```{r pca}
+# Factor-Augmented Regression (Unsupervised PCA via irlba)
+r_max   <- 50
+pca_fit <- prcomp_irlba(X_text_tr, n = r_max, center = TRUE, scale. = TRUE)
+F_tr    <- pca_fit$x
+F_te    <- predict(pca_fit, newdata = X_text_te)
+
+# --- Bai & Ng (2002) Information Criteria ---
+n_tr  <- nrow(X_text_tr)
+p_tr  <- ncol(X_text_tr)
+k_seq <- 0:r_max
+V_k   <- 1 - c(0, cumsum((pca_fit$sdev^2) / p_tr))
+
+g1 <- ((n_tr + p_tr) / (n_tr * p_tr)) * log((n_tr * p_tr) / (n_tr + p_tr))
+g2 <- ((n_tr + p_tr) / (n_tr * p_tr)) * log(min(n_tr, p_tr))
+g3 <- log(min(n_tr, p_tr)) / min(n_tr, p_tr)
+
+IC1 <- log(V_k) + k_seq * g1
+IC2 <- log(V_k) + k_seq * g2
+IC3 <- log(V_k) + k_seq * g3
+
+cat("Bai & Ng optimal r -> IC1:", k_seq[which.min(IC1)],
+    "| IC2:", k_seq[which.min(IC2)],
+    "| IC3:", k_seq[which.min(IC3)], "\n")
+
+r_opt <- k_seq[which.min(IC2)]
+fa_tr <- cbind(ols_df_tr, as.data.frame(F_tr[, 1:r_opt]))
+fa_te <- cbind(ols_df_te, as.data.frame(F_te[, 1:r_opt]))
+fit_fa  <- lm(y_tr ~ ., data = fa_tr)
+pred_fa <- predict(fit_fa, newdata = fa_te)
+```
+
+```{r pls-function}
+# --- Partial Least Squares (PLS1) on a sparse matrix, without densifying X ---
+fit_sparse_pls <- function(X_train, y_train, X_test, ncomp = 30) {
+  mu <- Matrix::colMeans(X_train)
+  sd <- sqrt(pmax(0, Matrix::colMeans(X_train^2) - mu^2))
+  sd[sd == 0] <- 1
+
+  Ax    <- function(v) { vs <- v / sd; as.numeric(X_train %*% vs) - sum(mu * vs) }
+  Atx   <- function(u) { (as.numeric(Matrix::crossprod(X_train, u)) - sum(u) * mu) / sd }
+  Ax_te <- function(v) { vs <- v / sd; as.numeric(X_test %*% vs) - sum(mu * vs) }
+
+  s     <- Atx(y_train - mean(y_train))
+  T_tr  <- matrix(0, nrow = nrow(X_train), ncol = ncomp)
+  R_mat <- matrix(0, nrow = ncol(X_train), ncol = ncomp)
+  V_mat <- matrix(0, nrow = ncol(X_train), ncol = ncomp)
+
+  for (m in seq_len(ncomp)) {
+    r     <- s
+    t_vec <- Ax(r)
+    if (m > 1) {
+      a_t   <- as.numeric(crossprod(T_tr[, 1:(m - 1), drop = FALSE], t_vec))
+      t_vec <- t_vec - as.numeric(T_tr[, 1:(m - 1), drop = FALSE] %*% a_t)
+      r     <- r - as.numeric(R_mat[, 1:(m - 1), drop = FALSE] %*% a_t)
+    }
+    t_norm <- sqrt(sum(t_vec^2))
+    t_vec  <- t_vec / t_norm
+    r      <- r / t_norm
+    T_tr[, m]  <- t_vec
+    R_mat[, m] <- r
+
+    v_vec <- Atx(t_vec)
+    if (m > 1) {
+      a_v   <- as.numeric(crossprod(V_mat[, 1:(m - 1), drop = FALSE], v_vec))
+      v_vec <- v_vec - as.numeric(V_mat[, 1:(m - 1), drop = FALSE] %*% a_v)
+    }
+    v_vec <- v_vec / sqrt(sum(v_vec^2))
+    V_mat[, m] <- v_vec
+    s <- s - v_vec * sum(v_vec * s)
+  }
+
+  T_te <- matrix(0, nrow = nrow(X_test), ncol = ncomp)
+  for (m in seq_len(ncomp)) T_te[, m] <- Ax_te(R_mat[, m])
+
+  colnames(T_tr) <- colnames(T_te) <- paste0("PLS_", seq_len(ncomp))
+  list(T_tr = T_tr, T_te = T_te)
+}
+```
+
+```{r pls-cv}
+# --- PLS with 5-Fold CV to select M ---
+set.seed(42)
+K      <- 5
+m_grid <- c(1, 2, 3, 5, 8, 10, 15, 20, 25, 30)
+folds  <- sample(rep(seq_len(K), length.out = length(y_tr)))
+cv_mspe <- matrix(0, nrow = K, ncol = length(m_grid))
+colnames(cv_mspe) <- paste0("M=", m_grid)
+
+for (k in seq_len(K)) {
+  va_k <- which(folds == k)
+  tr_k <- which(folds != k)
+  ols_k <- lm(y_tr[tr_k] ~ ., data = ols_df_tr[tr_k, , drop = FALSE])
+  pls_k <- fit_sparse_pls(
+    X_train = X_text_tr[tr_k, ],
+    y_train = resid(ols_k),
+    X_test  = X_text_tr[va_k, ],
+    ncomp   = max(m_grid)
+  )
+  for (j in seq_along(m_grid)) {
+    m <- m_grid[j]
+    df_tr_m <- cbind(ols_df_tr[tr_k, , drop = FALSE], as.data.frame(pls_k$T_tr[, 1:m, drop = FALSE]))
+    df_va_m <- cbind(ols_df_tr[va_k, , drop = FALSE], as.data.frame(pls_k$T_te[, 1:m, drop = FALSE]))
+    mod_m  <- lm(y_tr[tr_k] ~ ., data = df_tr_m)
+    pred_m <- suppressWarnings(predict(mod_m, newdata = df_va_m))
+    cv_mspe[k, j] <- mean((pred_m - y_tr[va_k])^2)
+  }
+}
+
+mean_cv_mspe <- colMeans(cv_mspe)
+m_opt <- m_grid[which.min(mean_cv_mspe)]
+print(round(mean_cv_mspe, 4))
+cat("Optimal number of PLS components (M_opt):", m_opt, "\n")
+
+# Refit on the full training set and evaluate on the test set
+pls_full    <- fit_sparse_pls(X_text_tr, resid(fit_ols), X_text_te, ncomp = m_opt)
+fit_pls_cv  <- lm(y_tr ~ ., data = cbind(ols_df_tr, as.data.frame(pls_full$T_tr)))
+pred_pls_cv <- predict(fit_pls_cv, newdata = cbind(ols_df_te, as.data.frame(pls_full$T_te)))
+```
+
+Scree plot.
+
+```{r scree}
+library(patchwork)
+
+pve     <- 100 * (pca_fit$sdev^2) / ncol(X_text_tr)
+cum_pve <- cumsum(pve)
+scree_df <- data.frame(PC = seq_along(pve), PVE = pve, Cum_PVE = cum_pve)
+
+cat(sprintf("Top %d PCs explain %.2f%% of total variance in X_text (Top %d: %.2f%%)\n",
+            r_opt, cum_pve[r_opt], r_max, cum_pve[r_max]))
+
+p_scree_marg <- ggplot(scree_df, aes(x = PC, y = PVE)) +
+  geom_line(color = "#1B4F72", linewidth = 0.8) +
+  geom_point(color = "#1B4F72", size = 1.8) +
+  geom_vline(xintercept = r_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(title = "Scree Plot (Marginal PVE)", x = "Principal Component (k)",
+       y = "Proportion of Variance Explained (%)") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+p_scree_cum <- ggplot(scree_df, aes(x = PC, y = Cum_PVE)) +
+  geom_line(color = "#2E86C1", linewidth = 0.8) +
+  geom_point(color = "#2E86C1", size = 1.8) +
+  geom_vline(xintercept = r_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(title = "Cumulative Variance Explained", x = "Principal Component (k)",
+       y = "Cumulative PVE (%)") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+p_scree <- p_scree_marg | p_scree_cum
+print(p_scree)
+ggsave("pca_scree_plot.png", plot = p_scree, width = 9.5, height = 4.2, dpi = 300, bg = "#F5F7FA")
+```
+
+Compare IC2 r to Scree r.
+
+```{r ic2-vs-scree}
+r_scree <- 5
+fa5_tr   <- cbind(ols_df_tr, as.data.frame(F_tr[, 1:r_scree]))
+fa5_te   <- cbind(ols_df_te, as.data.frame(F_te[, 1:r_scree]))
+fit_fa5  <- lm(y_tr ~ ., data = fa5_tr)
+pred_fa5 <- predict(fit_fa5, newdata = fa5_te)
+
+calc_metrics <- function(pred, actual) {
+  mspe <- mean((pred - actual)^2)
+  r2   <- 1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2)
+  c(MSPE = mspe, OOS_R2 = r2)
+}
+
+pca_comp <- rbind(
+  Factor_PCA_IC2   = c(calc_metrics(pred_fa,  y_te), Cum_PVE_Pct = cum_pve[r_opt]),
+  Factor_PCA_Scree = c(calc_metrics(pred_fa5, y_te), Cum_PVE_Pct = cum_pve[r_scree])
+)
+print(round(pca_comp, 4))
+
+diff_e2 <- (y_te - pred_fa)^2 - (y_te - pred_fa5)^2
+tt_pca  <- t.test(diff_e2)
+cat(sprintf("\nPaired t-test (IC2 r=%d vs. Scree r=%d): MSPE Diff = %.5f, t = %.3f, p = %.3e\n",
+            r_opt, r_scree, mean(diff_e2), as.numeric(tt_pca$statistic), tt_pca$p.value))
+
+pca_plot_df <- data.frame(
+  Model = c(
+    sprintf("Factor PCA (IC2, r = %d)\n[%.2f%% Text PVE]", r_opt, cum_pve[r_opt]),
+    sprintf("Factor PCA (Scree, r = %d)\n[%.2f%% Text PVE]", r_scree, cum_pve[r_scree])
+  ),
+  MSPE   = as.numeric(pca_comp[, "MSPE"]),
+  OOS_R2 = as.numeric(pca_comp[, "OOS_R2"]) * 100,
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Model    = factor(Model, levels = Model),
+    is_best  = MSPE == min(MSPE),
+    mspe_lab = ifelse(is_best, sprintf("%.4f (Best)", MSPE), sprintf("%.4f", MSPE)),
+    r2_lab   = sprintf("%.2f%%", OOS_R2)
+  )
+
+pca_pal <- c("TRUE" = "#1B4F72", "FALSE" = "#D4AC0D")
+pca_theme <- theme_minimal(base_size = 11) +
+  theme(panel.grid.major.x = element_blank(), panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold", color = "#1B365D", size = 11, hjust = 0.5),
+        axis.text.x = element_text(color = "black", size = 9.5),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+
+p_pca_mspe <- ggplot(pca_plot_df, aes(x = Model, y = MSPE, fill = as.character(is_best))) +
+  geom_col(width = 0.45, show.legend = FALSE) +
+  geom_text(aes(label = mspe_lab, fontface = ifelse(is_best, "bold", "plain")),
+            vjust = -0.5, size = 3.5, color = "#2C3E50") +
+  scale_fill_manual(values = pca_pal) +
+  scale_y_continuous(limits = c(0, max(pca_plot_df$MSPE) * 1.18), expand = c(0, 0)) +
+  labs(title = "Out-of-Sample Prediction Error (MSPE)", x = NULL, y = "Test MSPE (Lower is Better)") +
+  pca_theme + theme(plot.margin = margin(8, 12, 8, 8))
+
+p_pca_r2 <- ggplot(pca_plot_df, aes(x = Model, y = OOS_R2, fill = as.character(is_best))) +
+  geom_col(width = 0.45, show.legend = FALSE) +
+  geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
+            vjust = -0.5, size = 3.5, color = "#2C3E50") +
+  scale_fill_manual(values = pca_pal) +
+  scale_y_continuous(limits = c(0, max(pca_plot_df$OOS_R2) * 1.18), expand = c(0, 0)) +
+  labs(title = "Out-of-Sample Variance Explained (R²)", x = NULL, y = "Out-of-Sample R² % (Higher is Better)") +
+  pca_theme + theme(plot.margin = margin(8, 8, 8, 12))
+
+p_pca_comp <- (p_pca_mspe | p_pca_r2) +
+  plot_annotation(
+    title = "Factor Selection Robustness: Bai & Ng (IC2) vs. Scree-Plot Elbow",
+    subtitle = sprintf("20%% Held-Out Test Set | Paired t-test on Squared Errors: Diff = %.4f, t = %.2f, p = %.2e",
+                       mean(diff_e2), as.numeric(tt_pca$statistic), tt_pca$p.value),
+    theme = theme(
+      plot.title = element_text(face = "bold", size = 13, color = "#1B365D", hjust = 0.5),
+      plot.subtitle = element_text(size = 9.5, color = "#5A6772", hjust = 0.5),
+      plot.background = element_rect(fill = "#F5F7FA"),
+      panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA")
+    )
+  )
+print(p_pca_comp)
+ggsave("pca_ic2_vs_scree5.png", plot = p_pca_comp, width = 9.5, height = 4.6, dpi = 300, bg = "#F5F7FA")
+```
+
+The performance table.
+
+```{r performance}
+eval_model <- function(pred, actual) {
+  mspe <- mean((pred - actual)^2)
+  r2   <- 1 - sum((actual - pred)^2) / sum((actual - mean(actual))^2)
+  c(MSPE = mspe, OOS_R2 = r2)
+}
+
+results <- rbind(
+  Baseline_OLS    = eval_model(pred_ols,         y_te),
+  Full_OLS        = eval_model(pred_full_ols,    y_te),
+  Factor_PCA_IC2  = eval_model(pred_fa,          y_te),
+  Factor_PLS_CV   = eval_model(pred_pls_cv,      y_te),
+  Ridge           = eval_model(pred_ridge,       y_te),
+  Lasso           = eval_model(pred_lasso,       y_te),
+  Elastic_Net     = eval_model(pred_elastic,     y_te),
+  Adaptive_Lasso  = eval_model(pred_adapt,       y_te)
+)
+print(round(results, 4))
+```
+
+Full-OLS convergence check: `glmnet(lambda = 0)` only approximates OLS.
+
+```{r ols-check}
+fit_full_ols_tight <- glmnet(X_tr, y_tr, alpha = 0, lambda = 0, thresh = 1e-12, maxit = 1e6)
+pred_tight <- as.numeric(predict(fit_full_ols_tight, newx = X_te))
+cat(sprintf("Max |prediction difference|: %.5f | OOS R2 default: %.4f | tight: %.4f\n",
+            max(abs(pred_tight - pred_full_ols)),
+            eval_model(pred_full_ols, y_te)["OOS_R2"], eval_model(pred_tight, y_te)["OOS_R2"]))
+# If these match, write "computed by coordinate descent (converged)" in the paper.
+```
+
+PLS CV error plot.
+
+```{r pls-cv-plot}
+pls_cv_df <- data.frame(M = m_grid, CV_MSPE = mean_cv_mspe)
+p_pls_cv <- ggplot(pls_cv_df, aes(x = M, y = CV_MSPE)) +
+  geom_line(color = "#1B4F72", linewidth = 0.9) +
+  geom_point(color = "#1B4F72", size = 2.4) +
+  geom_vline(xintercept = m_opt, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+  labs(title = paste0("PLS Cross-Validation Error (Optimal M = ", m_opt, ")"),
+       x = "Number of PLS Components (M)", y = "5-Fold CV MSPE") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold", color = "#1B365D"),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+print(p_pls_cv)
+ggsave("pls_cv_error.png", plot = p_pls_cv, width = 7.5, height = 4.8, dpi = 300, bg = "#F5F7FA")
+```
+
+Sparsity and top terms.
+
+```{r sparsity}
+count_nz <- function(cv_mod) {
+  b <- as.numeric(coef(cv_mod, s = "lambda.min"))[-1]
+  sum(b[(p_ctrl + 1):length(b)] != 0)
+}
+cat("Non-zero text terms -> Ridge:", count_nz(cv_ridge),
+    "| Elastic Net:", count_nz(cv_elastic),
+    "| Lasso:", count_nz(cv_lasso),
+    "| Adaptive Lasso:", count_nz(cv_adapt), "\n")
+
+lasso_b <- as.numeric(coef(cv_lasso, s = "lambda.min"))[-1]
+text_b  <- lasso_b[(p_ctrl + 1):length(lasso_b)]
+names(text_b) <- colnames(X_text_tr)
+
+cat("\nTop 15 Highest-Wage Terms (raw coefficients):\n")
+print(round(sort(text_b, decreasing = TRUE)[1:15], 4))
+cat("\nTop 15 Lowest-Wage Terms (raw coefficients):\n")
+print(round(sort(text_b, decreasing = FALSE)[1:15], 4))
+
+# Standardised: 1-SD impact on log wage
+col_means <- Matrix::colMeans(X_text_tr)
+col_sds   <- sqrt(pmax(0, Matrix::colMeans(X_text_tr^2) - col_means^2))
+std_b <- text_b * col_sds
+names(std_b) <- colnames(X_text_tr)
+cat("\nTop 15 Standardized Highest-Wage Terms:\n")
+print(round(sort(std_b, decreasing = TRUE)[1:15], 4))
+cat("\nTop 15 Standardized Lowest-Wage Terms:\n")
+print(round(sort(std_b, decreasing = FALSE)[1:15], 4))
+
+# Sparsity vs prediction trade-off (lambda.min vs lambda.1se)
+eval_cv <- function(cv_mod, s_rule) {
+  pred <- as.numeric(predict(cv_mod, s = s_rule, newx = X_te))
+  mspe <- mean((pred - y_te)^2)
+  r2   <- 1 - sum((y_te - pred)^2) / sum((y_te - mean(y_te))^2)
+  b    <- as.numeric(coef(cv_mod, s = s_rule))[-1]
+  nz   <- sum(b[(p_ctrl + 1):length(b)] != 0)
+  c(MSPE = round(mspe, 4), OOS_R2 = round(r2, 4), NonZero_Text = nz)
+}
+sparsity_tradeoff <- rbind(
+  Lasso_min      = eval_cv(cv_lasso,   "lambda.min"),
+  Lasso_1se      = eval_cv(cv_lasso,   "lambda.1se"),
+  ElasticNet_min = eval_cv(cv_elastic, "lambda.min"),
+  ElasticNet_1se = eval_cv(cv_elastic, "lambda.1se"),
+  AdaptLasso_min = eval_cv(cv_adapt,   "lambda.min"),
+  AdaptLasso_1se = eval_cv(cv_adapt,   "lambda.1se")
+)
+print(sparsity_tradeoff)
+```
+
+# Vocabulary Audit
+
+```{r vocab-audit}
+vocab    <- featnames(dfm_tr)
+doc_prop <- docfreq(dfm_tr) / ndoc(dfm_tr)
+
+short_toks <- vocab[nchar(vocab) <= 2]
+cat("Short tokens (<= 2 chars):", length(short_toks), "\n")
+print(short_toks)
+
+cat("\nTop 40 Most Frequent Terms (% of postings):\n")
+print(round(sort(doc_prop, decreasing = TRUE)[1:40] * 100, 1))
+
+set.seed(42)
+cat("\nRandom Sample of 60 Retained Features:\n")
+print(sample(vocab, 60))
+
+weird_toks <- vocab[grepl("^[0-9]|[^a-z_]|__|amp|nbsp|http|www", vocab)]
+cat("\nPotentially malformed / HTML tokens:", length(weird_toks), "\n")
+print(head(weird_toks, 40))
+
+# What drives unsupervised PCA? Top 15 loadings of PC1 and PC2
+rownames(pca_fit$rotation) <- colnames(X_text_tr)
+print(round(pca_fit$rotation[order(abs(pca_fit$rotation[, 1]), decreasing = TRUE)[1:15], 1], 4))
+print(round(pca_fit$rotation[order(abs(pca_fit$rotation[, 2]), decreasing = TRUE)[1:15], 2], 4))
+```
+
+# Stem-Based Inference (original skill definitions, kept for comparison)
+
+The new skill definitions are in Part B. This section keeps the old stem dummies
+so you can show how much the measurement change matters.
+
+```{r stem-targets}
+library(desla)
+library(hdm)
+
+candidates <- c("python", "sql", "excel", "cloud", "aw", "ai", "machin_learn",
+                "manag", "leadership", "communic", "sale", "nurs", "account")
+target_skills <- intersect(candidates, colnames(X_text_bin))
+print(target_skills)
+
+top_terms <- names(sort(colSums(X_text_bin > 0), decreasing = TRUE))[1:500]
+keep_text <- union(top_terms, target_skills)
+X_inf <- cbind(as.matrix(X_ctrl), as.matrix(X_text_bin[, keep_text]))
+H_idx <- which(colnames(X_inf) %in% target_skills)
+```
+
+PDS (stem-based).
+
+```{r stem-pds}
+ds_fit <- rlassoEffects(x = X_inf, y = y, index = H_idx, method = "double selection")
+summary(ds_fit)
+confint(ds_fit)
+
+label_map <- c(
+  python = "Python", manag = "Management", leadership = "Leadership",
+  machin_learn = "Machine Learning", sql = "SQL", ai = "AI", cloud = "Cloud",
+  aw = "AWS", nurs = "Nursing", account = "Accounting / Account",
+  sale = "Sales", communic = "Communication", excel = "Excel"
+)
+
+res <- as.data.frame(summary(ds_fit)$coefficients)
+colnames(res) <- c("Estimate", "SE", "t_stat", "p_raw")
+res$p_bonf <- p.adjust(res$p_raw, method = "bonferroni")
+res$p_holm <- p.adjust(res$p_raw, method = "holm")
+res <- res[order(res$p_raw), ]
+print(res[, c("Estimate", "p_raw", "p_bonf", "p_holm")], digits = 4)
+
+set.seed(42)
+ci_joint <- confint(ds_fit, level = 0.95, joint = TRUE)
+print(round(ci_joint, 4))
+```
+
+DSL (stem-based, N = 5,000 subsample). The cache file has a new name, so no old results are reused.
+
+```{r stem-dsl}
+if (!file.exists("dsl_fit_stem_v2.rds")) {
+  set.seed(42)
+  sub_idx_stem <- sample(seq_len(nrow(X_inf)), 5000)
+  X_sub <- X_inf[sub_idx_stem, ]
+  y_sub <- y[sub_idx_stem]
+  non_const <- apply(X_sub, 2, function(col) var(col) > 0)
+  X_sub <- X_sub[, non_const, drop = FALSE]
+  H_sub <- which(colnames(X_sub) %in% target_skills)
+  dsl_skills <- colnames(X_sub)[H_sub]
+  dsl_fit <- desla(X = X_sub, y = y_sub, H = H_sub, alphas = 0.05, parallel = TRUE, threads = 4)
+  stopifnot(length(dsl_skills) == length(dsl_fit$bhat))
+  saveRDS(list(fit = dsl_fit, skills = dsl_skills), "dsl_fit_stem_v2.rds")
+} else {
+  dsl_cache  <- readRDS("dsl_fit_stem_v2.rds")
+  dsl_fit    <- dsl_cache$fit
+  dsl_skills <- dsl_cache$skills
+}
+
+dsl_est   <- as.numeric(dsl_fit$bhat)
+dsl_se    <- as.numeric(dsl_fit$standard_errors)
+dsl_p_raw <- 2 * (1 - pnorm(abs(dsl_est / dsl_se)))
+dsl_df <- data.frame(
+  raw_skill   = dsl_skills,
+  DSL_Est     = dsl_est,
+  DSL_SE      = dsl_se,
+  DSL_CI_Low  = as.numeric(dsl_fit$intervals[, 1]),
+  DSL_CI_High = as.numeric(dsl_fit$intervals[, 3]),
+  DSL_p_raw   = dsl_p_raw,
+  DSL_p_bonf  = p.adjust(dsl_p_raw, method = "bonferroni"),
+  DSL_p_holm  = p.adjust(dsl_p_raw, method = "holm"),
+  stringsAsFactors = FALSE
+)
+print(dsl_df, digits = 4, row.names = FALSE)
+
+wald_res <- dsl_fit$wald_test$joint_test
+cat(sprintf("\nJoint Wald Test (H0: beta_H = 0): chi2(%d) = %.2f, p-value = %.3e\n",
+            length(dsl_skills), wald_res["test_stat"], wald_res["p_value"]))
+
+pds_sum <- as.data.frame(summary(ds_fit)$coefficients)
+pds_ci  <- confint(ds_fit)
+pds_df <- data.frame(
+  raw_skill   = rownames(pds_sum),
+  PDS_Est     = pds_sum[, "Estimate."],
+  PDS_SE      = pds_sum[, "Std. Error"],
+  PDS_CI_Low  = pds_ci[, 1],
+  PDS_CI_High = pds_ci[, 2],
+  PDS_p_bonf  = p.adjust(pds_sum[, "Pr(>|t|)"], method = "bonferroni"),
+  stringsAsFactors = FALSE
+)
+comp_inf <- merge(pds_df, dsl_df, by = "raw_skill") %>%
+  mutate(Skill = ifelse(raw_skill %in% names(label_map), label_map[raw_skill], raw_skill),
+         SE_Ratio = DSL_SE / PDS_SE,
+         Both_Sig_Bonf = (PDS_p_bonf < 0.05) & (DSL_p_bonf < 0.05)) %>%
+  arrange(desc(PDS_Est))
+print(comp_inf[, c("Skill", "PDS_Est", "PDS_SE", "DSL_Est", "DSL_SE", "SE_Ratio", "Both_Sig_Bonf")],
+      digits = 4, row.names = FALSE)
+```
+
+# Tree-Guided Aggregation
+
+```{r tree-setup}
+sparse_cor <- function(X) {
+  n  <- nrow(X)
+  mu <- Matrix::colMeans(X)
+  sd <- sqrt(pmax(0, Matrix::colMeans(X^2) - mu^2))
+  sd[sd == 0] <- 1
+  cov_mat <- (as.matrix(Matrix::crossprod(X)) / n) - tcrossprod(mu)
+  cor_mat <- cov_mat / tcrossprod(sd)
+  cor_mat[cor_mat >  1] <-  1
+  cor_mat[cor_mat < -1] <- -1
+  diag(cor_mat) <- 1
+  cor_mat
+}
+
+# Sparse tree matrix A: all p leaves + internal branches of size <= max_size
+build_tree_matrix_capped <- function(hc, max_size = 50) {
+  p <- length(hc$order)
+  m <- nrow(hc$merge)
+  desc <- vector("list", p + m)
+  for (j in seq_len(p)) desc[[j]] <- j
+  for (k in seq_len(m)) {
+    left  <- hc$merge[k, 1]
+    right <- hc$merge[k, 2]
+    idx_l <- if (left  < 0) -left  else p + left
+    idx_r <- if (right < 0) -right else p + right
+    desc[[p + k]] <- c(desc[[idx_l]], desc[[idx_r]])
+  }
+  keep_idx  <- which(seq_along(desc) <= p | lengths(desc) <= max_size)
+  desc_keep <- desc[keep_idx]
+  i_idx <- unlist(desc_keep)
+  j_idx <- rep(seq_along(desc_keep), lengths(desc_keep))
+  list(A = sparseMatrix(i = i_idx, j = j_idx, x = 1, dims = c(p, length(desc_keep))),
+       desc = desc_keep)
+}
+
+# Cluster all p_text features on the TRAINING set only
+cor_mat  <- sparse_cor(X_text_tr)
+hc_tree  <- hclust(as.dist(1 - cor_mat), method = "average")
+tree_obj <- build_tree_matrix_capped(hc_tree, max_size = 50)
+rm(cor_mat); gc()
+
+Z_tr <- X_text_tr %*% tree_obj$A
+Z_te <- X_text_te %*% tree_obj$A
+X_tag_tr <- cbind(X_ctrl[train_idx, ], Z_tr)
+X_tag_te <- cbind(X_ctrl[-train_idx, ], Z_te)
+pf_tag   <- c(rep(0, p_ctrl), rep(1, ncol(Z_tr)))
+
+cv_tree_agg   <- cv.glmnet(X_tag_tr, y_tr, alpha = 1, penalty.factor = pf_tag, foldid = foldid)
+pred_tree_agg <- as.numeric(predict(cv_tree_agg, s = "lambda.min", newx = X_tag_te))
+print(round(eval_model(pred_tree_agg, y_te), 4))
+```
+
+Inspect fused clusters.
+
+```{r tree-inspect}
+p_full_text <- ncol(X_text_tr)
+gamma_hat <- as.numeric(coef(cv_tree_agg, s = "lambda.1se"))[-1][(p_ctrl + 1):ncol(X_tag_tr)]
+active_br <- which(gamma_hat != 0 & seq_along(gamma_hat) > p_full_text)
+cat("Active fused branches (at lambda.1se):", length(active_br), "\n")
+
+top_br <- active_br[order(abs(gamma_hat[active_br]), decreasing = TRUE)]
+for (b in head(top_br, 10)) {
+  words <- colnames(X_text_tr)[tree_obj$desc[[b]]]
+  cat(sprintf("Gamma = %+.4f | Words (%d): %s\n",
+              gamma_hat[b], length(words), paste(words, collapse = ", ")))
+}
+```
+
+Visualise clusters.
+
+```{r tree-plot, fig.width = 13, fig.height = 6.8}
+neg_br  <- active_br[gamma_hat[active_br] < 0]
+pos_br  <- active_br[gamma_hat[active_br] > 0]
+zero_br <- which(gamma_hat == 0 & seq_along(gamma_hat) > p_full_text & lengths(tree_obj$desc) == 2)
+
+sel_neg <- neg_br[order(gamma_hat[neg_br])][1:3]
+sel_pos <- pos_br[order(gamma_hat[pos_br], decreasing = TRUE)][1:3]
+sel_br  <- c(sel_neg, zero_br[1], rev(sel_pos))
+
+clusters <- lapply(sel_br, function(b) {
+  g <- gamma_hat[b]
+  list(words = colnames(X_text_tr)[tree_obj$desc[[b]]],
+       gamma = g,
+       type  = ifelse(g > 0, "pos", ifelse(g < 0, "neg", "zero")),
+       label = ifelse(g == 0, "γ = 0", sprintf("γ = %+.4f", g)))
+})
+
+leaf_step   <- 0.90
+cluster_gap <- 1.05
+y_leaf      <- 1.05
+x_cursor    <- 0
+edges_df <- data.frame(); nodes_df <- data.frame()
+leaves_df <- data.frame(); boxes_df <- data.frame()
+
+for (i in seq_along(clusters)) {
+  cl <- clusters[[i]]
+  n  <- length(cl$words)
+  xs <- x_cursor + (seq_len(n) - 1) * leaf_step
+  cx <- mean(xs)
+  h  <- ifelse(n >= 4, 2.75, ifelse(n == 3, 2.55, 2.40))
+  if (cl$type == "zero") h <- 2.35
+  clusters[[i]]$cx <- cx
+  clusters[[i]]$h  <- h
+  x_cursor <- max(xs) + leaf_step + cluster_gap
+
+  boxes_df <- rbind(boxes_df, data.frame(
+    xmin = min(xs) - 0.42, xmax = max(xs) + 0.42,
+    ymin = y_leaf - 0.22, ymax = h + 0.25,
+    cx = cx, h = h, type = cl$type, label = cl$label))
+  leaves_df <- rbind(leaves_df, data.frame(x = xs, y = y_leaf, word = cl$words, type = cl$type))
+
+  if (n == 3) {
+    mx <- mean(xs[1:2]); my <- 1.78
+    edges_df <- rbind(edges_df, data.frame(
+      x = c(cx, cx, mx, mx), y = c(h, h, my, my),
+      xend = c(mx, xs[3], xs[1], xs[2]), yend = c(my, y_leaf, y_leaf, y_leaf),
+      type = cl$type))
+    nodes_df <- rbind(nodes_df, data.frame(x = mx, y = my, type = cl$type, role = "sub"))
+  } else if (n == 4) {
+    m1 <- mean(xs[1:2]); m2 <- mean(xs[3:4]); my <- 1.85
+    edges_df <- rbind(edges_df, data.frame(
+      x = c(cx, cx, m1, m1, m2, m2), y = c(h, h, my, my, my, my),
+      xend = c(m1, m2, xs[1], xs[2], xs[3], xs[4]),
+      yend = c(my, my, y_leaf, y_leaf, y_leaf, y_leaf),
+      type = cl$type))
+    nodes_df <- rbind(nodes_df, data.frame(x = c(m1, m2), y = c(my, my), type = cl$type, role = "sub"))
+  } else {
+    edges_df <- rbind(edges_df, data.frame(
+      x = rep(cx, n), y = rep(h, n), xend = xs, yend = rep(y_leaf, n), type = cl$type))
+  }
+  nodes_df <- rbind(nodes_df, data.frame(x = cx, y = h, type = cl$type, role = "apex"))
+}
+
+cxs <- sapply(clusters, `[[`, "cx")
+hs  <- sapply(clusters, `[[`, "h")
+x_sub_L  <- mean(cxs[1:2]);          y_sub_L  <- 3.70
+x_mid_L  <- mean(c(x_sub_L, cxs[3])); y_mid_L  <- 4.60
+x_sub_R  <- mean(cxs[6:7]);          y_sub_R  <- 3.70
+x_mid_R  <- mean(c(cxs[5], x_sub_R)); y_mid_R  <- 4.45
+x_mid_CR <- mean(c(cxs[4], x_mid_R)); y_mid_CR <- 4.90
+x_root   <- mean(c(x_mid_L, x_mid_CR)); y_root <- 5.65
+
+upper_edges <- data.frame(
+  x    = c(x_root, x_root, x_mid_L, x_mid_L, x_sub_L, x_sub_L,
+           x_mid_CR, x_mid_CR, x_mid_R, x_mid_R, x_sub_R, x_sub_R),
+  y    = c(y_root, y_root, y_mid_L, y_mid_L, y_sub_L, y_sub_L,
+           y_mid_CR, y_mid_CR, y_mid_R, y_mid_R, y_sub_R, y_sub_R),
+  xend = c(x_mid_L, x_mid_CR, x_sub_L, cxs[3], cxs[1], cxs[2],
+           cxs[4], x_mid_R, cxs[5], x_sub_R, cxs[6], cxs[7]),
+  yend = c(y_mid_L, y_mid_CR, y_sub_L, hs[3], hs[1], hs[2],
+           hs[4], y_mid_R, hs[5], y_sub_R, hs[6], hs[7])
+)
+upper_nodes <- data.frame(
+  x = c(x_root, x_mid_L, x_sub_L, x_mid_CR, x_mid_R, x_sub_R),
+  y = c(y_root, y_mid_L, y_sub_L, y_mid_CR, y_mid_R, y_sub_R)
+)
+
+col_dark  <- c(pos = "#1B4F72", neg = "#C0392B", zero = "#7F8C8D")
+col_light <- c(pos = "#EBF5FB", neg = "#FDEDEC", zero = "#F4F6F7")
+
+p_tree <- ggplot() +
+  geom_rect(data = boxes_df,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax,
+                fill = type, color = type, linetype = type),
+            linewidth = 0.7, alpha = 0.85, show.legend = FALSE) +
+  geom_segment(data = upper_edges, aes(x = x, y = y, xend = xend, yend = yend),
+               color = "#B2BABB", linewidth = 0.7, linetype = "dashed") +
+  geom_point(data = upper_nodes, aes(x = x, y = y),
+             shape = 21, size = 3.2, fill = "white", color = "#7F8C8D", stroke = 0.9) +
+  geom_segment(data = edges_df,
+               aes(x = x, y = y, xend = xend, yend = yend, color = type, linetype = type),
+               linewidth = 0.95, show.legend = FALSE) +
+  geom_point(data = subset(nodes_df, role == "sub"), aes(x = x, y = y, color = type),
+             shape = 21, size = 2.4, fill = "white", stroke = 0.9, show.legend = FALSE) +
+  geom_point(data = subset(nodes_df, role == "apex"),
+             aes(x = x, y = y, color = type,
+                 fill = ifelse(type == "zero", "white", col_dark[type])),
+             shape = 21, size = 4.5, stroke = 1.1) +
+  geom_point(data = leaves_df,
+             aes(x = x, y = y, color = type,
+                 fill = ifelse(type == "zero", "white", col_dark[type])),
+             shape = 21, size = 2.3, stroke = 0.8, show.legend = FALSE) +
+  geom_text(data = leaves_df,
+            aes(x = x + 0.08, y = y_leaf - 0.34, label = word, color = type),
+            angle = 38, hjust = 1, vjust = 1, family = "mono",
+            size = 2.9, fontface = "bold", show.legend = FALSE) +
+  geom_label(data = boxes_df, aes(x = cx, y = h + 0.42, label = label, fill = type),
+             color = "black", size = 3.0, fontface = "bold", show.legend = FALSE) +
+  annotate("text", x = x_root, y = y_root + 0.28,
+           label = sprintf("Root of Full %s-Term Hierarchical Clustering Tree (Average Linkage, Correlation Distance)",
+                           format(p_text, big.mark = ",")),
+           fontface = "bold", size = 3.4, color = "#1B365D") +
+  annotate("label", x = x_root, y = y_root - 0.40,
+           label = "Upper branches zeroed out (γ = 0) or capped (> 50 terms)",
+           fontface = "italic", size = 2.9, color = "#5D6D7E", fill = "white") +
+  scale_color_manual(
+    values = col_dark,
+    labels = c(pos = "Active Branch (γ > 0)", neg = "Active Branch (γ < 0)", zero = "Zeroed Node (γ = 0)"),
+    name = NULL) +
+  scale_fill_manual(values = c(col_light, col_dark, white = "white"), guide = "none") +
+  scale_linetype_manual(values = c(pos = "solid", neg = "solid", zero = "dotted"), guide = "none") +
+  coord_cartesian(ylim = c(-0.65, 6.20), clip = "off") +
+  labs(title = "Tree-Guided Aggregation: Representative Fused Skill & Job-Posting Clusters",
+       subtitle = paste0("Top Active Branches at lambda.1se (", length(active_br),
+                         " Total Active Fused Branches; Yan & Bien, 2021 Reparameterization Z = XA)")) +
+  theme_void(base_size = 11) +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold", size = 13, color = "#1B365D", hjust = 0.5),
+        plot.subtitle = element_text(size = 9.5, color = "#566573", hjust = 0.5, margin = margin(b = 8)),
+        plot.margin = margin(12, 18, 12, 18),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+print(p_tree)
+ggsave("tree_guided_clusters.png", plot = p_tree, width = 13, height = 6.8, dpi = 300, bg = "#F5F7FA")
+```
+
+Top 10 clusters (lollipop).
+
+```{r tree-lollipop}
+top10_idx <- head(active_br[order(abs(gamma_hat[active_br]), decreasing = TRUE)], 10)
+cluster_df <- do.call(rbind, lapply(top10_idx, function(b) {
+  w <- colnames(X_text_tr)[tree_obj$desc[[b]]]
+  data.frame(gamma = gamma_hat[b], size = length(w),
+             label = paste0(stringr::str_wrap(paste(w, collapse = ", "), width = 26), " (k=", length(w), ")"),
+             sign  = ifelse(gamma_hat[b] > 0, "Positive Wage Cluster", "Negative Wage Cluster"),
+             stringsAsFactors = FALSE)
+})) %>% mutate(label = reorder(label, gamma))
+
+p_clusters <- ggplot(cluster_df, aes(x = gamma, y = label, color = sign)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey45", linewidth = 0.6) +
+  geom_segment(aes(x = 0, xend = gamma, y = label, yend = label), linewidth = 1.0) +
+  geom_point(aes(size = size)) +
+  geom_text(aes(label = sprintf("%+.4f", gamma), hjust = ifelse(gamma > 0, -0.25, 1.25)),
+            size = 3.1, fontface = "bold", show.legend = FALSE) +
+  scale_color_manual(values = c("Positive Wage Cluster" = "#1B4F72",
+                                "Negative Wage Cluster" = "#C0392B"), name = NULL) +
+  scale_size_continuous(range = c(3, 5.5), breaks = c(2, 3, 4), name = "Words Fused (k)") +
+  scale_x_continuous(limits = c(min(cluster_df$gamma) * 1.38, max(cluster_df$gamma) * 1.70)) +
+  labs(title = "Top 10 Active Fused Word Clusters (Tree-Guided Aggregation)",
+       subtitle = paste0("Estimated Branch Coefficients at lambda.1se (", length(active_br),
+                         " Total Active Fused Branches; Yan & Bien, 2021)"),
+       x = "Estimated Branch Coefficient (γ)", y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title.position = "plot",
+        plot.title = element_text(face = "bold", color = "#1B365D", size = 12.5),
+        plot.subtitle = element_text(size = 9.5, color = "#566573"),
+        legend.position = "bottom", legend.box = "vertical", legend.box.just = "center",
+        legend.margin = margin(t = 2, b = 2),
+        panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        axis.text.y = element_text(family = "mono", color = "#1C2833", size = 9.0),
+        plot.margin = margin(10, 15, 10, 10),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+print(p_clusters)
+ggsave("tree_clusters_lollipop.png", plot = p_clusters, width = 9.5, height = 5.2, dpi = 300, bg = "#F5F7FA")
+```
+
+# Final Prediction Comparison
+
+Paired t-test on test squared errors vs. Ridge, with Holm adjustment over all 10 comparisons.
+
+```{r dm-table}
+pred_list <- list(
+  Baseline_OLS    = pred_ols,
+  Full_OLS        = pred_full_ols,
+  Factor_PCA_IC2  = pred_fa,
+  Factor_PLS_CV   = pred_pls_cv,
+  Lasso           = pred_lasso,
+  Elastic_Net     = pred_elastic,
+  Adaptive_Lasso  = pred_adapt,
+  Tree_Agg_Lasso  = pred_tree_agg
+)
+e2_ridge <- (y_te - pred_ridge)^2
+
+dm_table <- do.call(rbind, lapply(names(pred_list), function(m_name) {
+  e2_m <- (y_te - pred_list[[m_name]])^2
+  diff <- e2_ridge - e2_m          # negative = Ridge has lower squared error
+  tt   <- t.test(diff)
+  data.frame(Model = m_name, MSPE_Diff = round(mean(diff), 5),
+             t_stat = round(as.numeric(tt$statistic), 3),
+             p_value = signif(tt$p.value, 4), stringsAsFactors = FALSE)
+}))
+dm_table$p_holm   <- signif(p.adjust(dm_table$p_value, method = "holm"), 4)
+dm_table$Sig_5pct <- dm_table$p_value < 0.05
+dm_table$Sig_Holm <- dm_table$p_holm  < 0.05
+print(dm_table, row.names = FALSE)
+```
+
+Visual comparison (with and without hybrids).
+
+```{r horse-race, fig.width = 12, fig.height = 5.8}
+results <- rbind(results, Tree_Agg_Lasso = eval_model(pred_tree_agg, y_te))
+
+model_label_map <- c(
+  Baseline_OLS = "Baseline OLS", Full_OLS = "Full OLS",
+  Factor_PCA_IC2 = "Factor PCA (IC2)", Factor_PLS_CV = "Factor PLS (CV)",
+  Ridge = "Ridge", Lasso = "Lasso", Elastic_Net = "Elastic Net",
+  Adaptive_Lasso = "Adaptive Lasso", Tree_Agg_Lasso = "Tree-Guided Agg."
+)
+pal <- c("Penalized Regression" = "#1B4F72",
+         "Factor / Dimension Reduction" = "#D4AC0D", "Structured Fusion" = "#8E44AD",
+         "OLS Benchmarks" = "#7F8C8D")
+
+perf_df_all <- data.frame(raw_name = rownames(results),
+                          MSPE = as.numeric(results[, "MSPE"]),
+                          OOS_R2 = as.numeric(results[, "OOS_R2"]) * 100,
+                          stringsAsFactors = FALSE) %>%
+  mutate(Model = model_label_map[raw_name],
+         Family = case_when(
+           raw_name %in% c("Baseline_OLS", "Full_OLS")            ~ "OLS Benchmarks",
+           raw_name %in% c("Factor_PCA_IC2", "Factor_PLS_CV")     ~ "Factor / Dimension Reduction",
+           raw_name %in% c("Tree_Agg_Lasso")                      ~ "Structured Fusion",
+           TRUE                                                   ~ "Penalized Regression"),
+         Family = factor(Family, levels = names(pal)))
+
+ols_mspe <- perf_df_all$MSPE[perf_df_all$raw_name == "Full_OLS"]
+ols_r2   <- perf_df_all$OOS_R2[perf_df_all$raw_name == "Full_OLS"]
+
+make_horse_race <- function(df, title) {
+  df <- df %>% mutate(Model = reorder(Model, -MSPE),
+                      is_best = MSPE == min(MSPE),
+                      mspe_lab = ifelse(is_best, sprintf("%.4f (Best)", MSPE), sprintf("%.4f", MSPE)),
+                      r2_lab = sprintf("%.2f%%", OOS_R2))
+  base_theme <- theme_minimal(base_size = 11) +
+    theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+          plot.title = element_text(face = "bold", color = "#1B365D", size = 11.5),
+          plot.background = element_rect(fill = "#F5F7FA"),
+          panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+  p1 <- ggplot(df, aes(x = MSPE, y = Model, fill = Family)) +
+    geom_vline(xintercept = ols_mspe, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+    geom_col(width = 0.65) +
+    geom_text(aes(label = mspe_lab, fontface = ifelse(is_best, "bold", "plain")),
+              hjust = -0.1, size = 3.2, color = "#2C3E50") +
+    annotate("label", x = ols_mspe, y = nrow(df) + 0.85, label = sprintf("Full OLS (%.4f)", ols_mspe),
+             size = 2.8, fontface = "bold", color = "#C0392B", fill = "#FDEDEC") +
+    scale_fill_manual(values = pal, drop = TRUE) +
+    scale_x_continuous(limits = c(0, max(df$MSPE) * 1.25), expand = c(0, 0)) +
+    scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
+    labs(title = "Out-of-Sample Prediction Error (MSPE)", x = "Test MSPE (Lower is Better)",
+         y = NULL, fill = NULL) +
+    base_theme + theme(axis.text.y = element_text(color = "black", size = 10),
+                       plot.margin = margin(5, 18, 5, 5))
+  p2 <- ggplot(df, aes(x = OOS_R2, y = Model, fill = Family)) +
+    geom_vline(xintercept = ols_r2, linetype = "dashed", color = "#C0392B", linewidth = 0.7) +
+    geom_col(width = 0.65) +
+    geom_text(aes(label = r2_lab, fontface = ifelse(is_best, "bold", "plain")),
+              hjust = -0.12, size = 3.2, color = "#2C3E50") +
+    annotate("label", x = ols_r2, y = nrow(df) + 0.85, label = sprintf("Full OLS (%.2f%%)", ols_r2),
+             size = 2.8, fontface = "bold", color = "#C0392B", fill = "#FDEDEC") +
+    scale_fill_manual(values = pal, drop = TRUE) +
+    scale_x_continuous(limits = c(0, max(df$OOS_R2) * 1.22), expand = c(0, 0)) +
+    scale_y_discrete(expand = expansion(add = c(0.6, 1.35))) +
+    labs(title = "Out-of-Sample Variance Explained (R²)", x = "Out-of-Sample R² % (Higher is Better)",
+         y = NULL, fill = NULL) +
+    base_theme + theme(axis.text.y = element_blank(), plot.margin = margin(5, 10, 5, 10))
+  (p1 | p2) + plot_layout(guides = "collect") +
+    plot_annotation(
+      title = title,
+      subtitle = paste0("20% Held-Out Test Set (N = ", format(nrow(jobs), big.mark = ","),
+                        " US LinkedIn Postings; p_text = ", format(p_text, big.mark = ","),
+                        " TF-IDF Features + Controls)"),
+      theme = theme(legend.position = "bottom",
+                    plot.title = element_text(face = "bold", size = 13.5, color = "#1B365D", hjust = 0.5),
+                    plot.subtitle = element_text(size = 10, color = "#5A6772", hjust = 0.5),
+                    plot.background = element_rect(fill = "#F5F7FA"))) &
+    guides(fill = guide_legend(nrow = 1))
+}
+
+
+p_horse_race_no_hyb <- make_horse_race(
+  filter(perf_df_all, !raw_name %in% c("Hybrid_FA_Lasso", "Hybrid_FA_ENet")),
+  "Model Performance Comparison: Predicting US Log Annual Wages")
+print(p_horse_race_no_hyb)
+ggsave("model_performance_no_hybrids.png", plot = p_horse_race_no_hyb, width = 12, height = 5.4, dpi = 300, bg = "#F5F7FA")
+```
+
+# PART B: Robustness and Inference with New Skill Definitions
+
+Expensive steps are cached. Delete the .rds files below whenever the leakage lists change
+(res_v1.rds only depends on the original filter and can stay).
+
+```{r B0-setup}
+library(sandwich)
+
+cache <- function(file, expr) {        # runs expr once, then reloads from disk
+  if (file.exists(file)) return(readRDS(file))
+  out <- expr; saveRDS(out, file); out
+}
+
+# Employer id for grouped splits and clustering (missing id = its own cluster)
+cl_id <- ifelse(is.na(jobs$company_id), paste0("solo_", seq_len(nrow(jobs))),
+                as.character(jobs$company_id))
+```
+
+## B1. Helpers
+
+```{r B1-helpers}
+build_design <- function(dfm_full, train_idx, ctrl, y) {
+  dtr <- dfm_trim(dfm_full[train_idx, ], min_docfreq = 0.005, max_docfreq = 0.80,
+                  docfreq_type = "prop")
+  dte <- dfm_match(dfm_full[-train_idx, ], features = featnames(dtr))
+  idf <- log10(ndoc(dtr) / docfreq(dtr))
+  Xt_tr <- as(dtr, "dgCMatrix") %*% Diagonal(x = idf)
+  Xt_te <- as(dte, "dgCMatrix") %*% Diagonal(x = idf)
+  colnames(Xt_tr) <- colnames(Xt_te) <- featnames(dtr)
+  list(Xt_tr = Xt_tr, Xt_te = Xt_te,
+       W_tr = ctrl[train_idx, ], W_te = ctrl[-train_idx, ],
+       y_tr = y[train_idx], y_te = y[-train_idx])
+}
+
+# Core models for robustness rows: Baseline OLS, Ridge, Lasso, Elastic Net, PCA (fixed r), PLS (fixed M)
+run_models_lite <- function(D, r_pca = 39, m_pls = 5, seed = 42) {
+  p_c <- ncol(D$W_tr); p_t <- ncol(D$Xt_tr)
+  X_tr <- cbind(D$W_tr, D$Xt_tr); X_te <- cbind(D$W_te, D$Xt_te)
+  set.seed(seed); fid <- sample(rep(1:10, length.out = length(D$y_tr)))
+  pf <- c(rep(0, p_c), rep(1, p_t))
+  pred <- list()
+
+  Wtr <- as.data.frame(as.matrix(D$W_tr)); Wte <- as.data.frame(as.matrix(D$W_te))
+  f0 <- lm(D$y_tr ~ ., data = Wtr)
+  pred$Baseline_OLS <- suppressWarnings(predict(f0, newdata = Wte))
+
+  cvr <- cv.glmnet(X_tr, D$y_tr, alpha = 0,   penalty.factor = pf, foldid = fid)
+  cvl <- cv.glmnet(X_tr, D$y_tr, alpha = 1,   penalty.factor = pf, foldid = fid)
+  cve <- cv.glmnet(X_tr, D$y_tr, alpha = 0.5, penalty.factor = pf, foldid = fid)
+  pred$Ridge       <- as.numeric(predict(cvr, s = "lambda.min", newx = X_te))
+  pred$Lasso       <- as.numeric(predict(cvl, s = "lambda.min", newx = X_te))
+  pred$Elastic_Net <- as.numeric(predict(cve, s = "lambda.min", newx = X_te))
+
+  pc  <- prcomp_irlba(D$Xt_tr, n = r_pca, center = TRUE, scale. = TRUE)
+  Ftr <- as.data.frame(pc$x); Fte <- as.data.frame(predict(pc, newdata = D$Xt_te))
+  fpc <- lm(D$y_tr ~ ., data = cbind(Wtr, Ftr))
+  pred$Factor_PCA <- suppressWarnings(predict(fpc, newdata = cbind(Wte, Fte)))
+
+  pls <- fit_sparse_pls(D$Xt_tr, resid(f0), D$Xt_te, ncomp = m_pls)
+  fpl <- lm(D$y_tr ~ ., data = cbind(Wtr, as.data.frame(pls$T_tr)))
+  pred$Factor_PLS <- suppressWarnings(
+    predict(fpl, newdata = cbind(Wte, as.data.frame(pls$T_te))))
+
+  e2_r <- (D$y_te - pred$Ridge)^2
+  tab <- do.call(rbind, lapply(names(pred), function(m) {
+    met <- eval_model(pred[[m]], D$y_te)
+    p <- if (m == "Ridge") NA else t.test(e2_r - (D$y_te - pred[[m]])^2)$p.value
+    data.frame(Model = m, MSPE = met[["MSPE"]], OOS_R2 = met[["OOS_R2"]], p_vs_Ridge = p)
+  }))
+  tab$p_holm <- p.adjust(tab$p_vs_Ridge, method = "holm")
+  b <- as.numeric(coef(cvl, s = "lambda.min"))[-1]
+  list(table = tab, p_text = p_t, n_train = length(D$y_tr), n_test = length(D$y_te),
+       lasso_nonzero = sum(b[(p_c + 1):length(b)] != 0))
+}
+```
+
+## B2 + B3. Leakage sensitivity and employer-grouped split
+
+```{r B2-B3-robustness}
+# B2: original filter (v1) vs cleaned filter (v2), same random split
+res_v1 <- cache("res_v1.rds", run_models_lite(build_design(dfm_raw_v1, train_idx, X_ctrl, y)))
+res_v2 <- cache("res_v2.rds", run_models_lite(build_design(dfm_raw,    train_idx, X_ctrl, y)))
+
+# B3: whole employers go to either train or test (about 20% of ads in test)
+set.seed(42)
+g_sizes <- table(cl_id)
+g_sizes <- g_sizes[sample(length(g_sizes))]
+test_groups   <- names(g_sizes)[cumsum(g_sizes) <= 0.2 * nrow(jobs)]
+train_idx_grp <- which(!cl_id %in% test_groups)
+cat(sprintf("Grouped split: %d train / %d test ads, %d test employers\n",
+            length(train_idx_grp), nrow(jobs) - length(train_idx_grp), length(test_groups)))
+res_grp <- cache("res_grp.rds", run_models_lite(build_design(dfm_raw, train_idx_grp, X_ctrl, y)))
+
+robust_tab <- rbind(
+  cbind(Spec = "Original filter (v1), random split",  res_v1$table),
+  cbind(Spec = "Cleaned filter (v2), random split",   res_v2$table),
+  cbind(Spec = "Cleaned filter (v2), employer split", res_grp$table))
+print(robust_tab, digits = 4, row.names = FALSE)
+cat("Text features p: v1 =", res_v1$p_text, "| v2 =", res_v2$p_text,
+    "| grouped =", res_grp$p_text, "\n")
+cat("Lasso non-zero text terms: v1 =", res_v1$lasso_nonzero, "| v2 =", res_v2$lasso_nonzero,
+    "| grouped =", res_grp$lasso_nonzero, "\n")
+# v1 -> v2 drop in R2 = leakage share; v2 -> employer split drop = template memorisation.
+```
+
+## B4. Skills measured on the raw text
+
+```{r B4-skills}
+txt <- gsub("[\u2018\u2019]", "'", jobs$full_text)
+
+skill_patterns <- c(
+  python           = "(?i)\\bpython\\b",
+  sql              = "(?i)\\b(sql|mysql|postgresql|t-sql)\\b",
+  excel            = "\\b(Excel|EXCEL)\\b(?! (?:in|at|as) )",     # not "excellent", not the verb
+  cloud            = "(?i)\\bcloud\\b",
+  aws              = "\\bAWS\\b|(?i:amazon web services)",
+  ai               = "\\b(AI|GenAI)\\b|(?i:artificial intelligence|generative ai)",
+  machine_learning = "(?i)\\b(machine learning|deep learning)\\b",
+  leadership       = "(?i)\\bleadership\\b",
+  managerial       = "(?i)\\b((people|team|staff|project|program) management|manag(e|es|ing) (a |the )?(team|staff|people|employees)|direct reports)\\b",
+  communication    = "(?i)\\b(communication skills|(written|verbal|oral)( and (written|verbal|oral))? communication)\\b",
+  sales            = "(?i)\\bsales\\b",
+  nursing          = "(?i:\\bnursing\\b|registered nurse)|\\bRN\\b",
+  accounting       = "(?i)\\b(accounting|gaap|accounts (payable|receivable)|bookkeeping)\\b"
+)
+S_mat <- sapply(skill_patterns, function(p) as.integer(grepl(p, txt, perl = TRUE)))
+colnames(S_mat) <- paste0("SK_", names(skill_patterns))   # prefix avoids name clashes
+
+# Spot-check matches in context (try every skill at least once interactively)
+peek <- function(pattern, n = 5, w = 60) {
+  hits <- which(grepl(pattern, txt, perl = TRUE)); set.seed(1)
+  for (i in sample(hits, min(n, length(hits)))) {
+    m <- regexpr(pattern, txt[i], perl = TRUE)
+    cat("...", substr(txt[i], max(1, m - w), m + attr(m, "match.length") + w), "...\n\n")
+  }
+}
+peek(skill_patterns["excel"])
+peek(skill_patterns["managerial"])
+
+# Old stem dummies vs new definitions: prevalence and overlap
+old_stems <- c(python = "python", sql = "sql", excel = "excel", cloud = "cloud", aws = "aw",
+               ai = "ai", machine_learning = "machin_learn", leadership = "leadership",
+               managerial = "manag", communication = "communic", sales = "sale",
+               nursing = "nurs", accounting = "account")
+have    <- old_stems[old_stems %in% colnames(X_text_bin)]
+old_mat <- as.matrix(X_text_bin[, have]); colnames(old_mat) <- names(have)
+new_mat <- S_mat[, paste0("SK_", names(have))]
+meas_tab <- data.frame(
+  old_stem_pct     = round(100 * colMeans(old_mat), 1),
+  new_pattern_pct  = round(100 * colMeans(new_mat), 1),
+  pct_old_also_new = round(100 * colSums(old_mat * new_mat) / pmax(1, colSums(old_mat)), 1))
+print(meas_tab)
+```
+
+## B5. Post-double-selection: forced controls, selection sizes, clustered SEs
+
+```{r B5-pds}
+# Text controls: binary stems, minus any feature that literally contains a target skill
+drop_comp <- c("python", "sql", "mysql", "postgresql", "excel", "cloud", "aw", "ai", "genai",
+               "artifici", "leadership", "sale", "nurs", "rn", "account", "gaap", "bookkeep")
+drop_phr  <- c("machin_learn", "deep_learn", "communic_skill", "written_communic",
+               "verbal_communic", "oral_communic", "written_verbal", "verbal_written",
+               "direct_report", "peopl_manag", "team_manag", "staff_manag", "project_manag",
+               "program_manag", "manag_team", "manag_staff", "regist_nurs")
+f_all   <- colnames(X_text_bin)
+ctrl_ok <- !(sub("_.*$", "", f_all) %in% drop_comp | sub("^.*_", "", f_all) %in% drop_comp |
+             f_all %in% drop_phr)
+make_C <- function(k) {
+  cand <- f_all[ctrl_ok]
+  top  <- names(sort(Matrix::colSums(X_text_bin[, cand]), decreasing = TRUE))[1:k]
+  X_text_bin[, top]
+}
+
+# PDS: partial out the 64 controls W first (never penalised), Lasso for the wage and
+# for each skill, then OLS on skill + W + union of selected text terms.
+pds_manual <- function(y, S, W, C, cluster = NULL) {
+  S <- as.matrix(S); W <- as.matrix(W); C <- as.matrix(C)
+  C <- C[, colSums(C) > 0 & colSums(C) < nrow(C), drop = FALSE]   # drop constant columns
+  qrW <- qr(cbind(1, W))
+  y_r <- qr.resid(qrW, y)
+  S_r <- qr.resid(qrW, S)
+  C_r <- qr.resid(qrW, C)
+  out <- lapply(seq_len(ncol(S)), function(j) {
+    Xc    <- cbind(S_r[, -j, drop = FALSE], C_r)
+    sel_y <- which(rlasso(Xc, y_r,      post = TRUE, intercept = FALSE)$index)
+    sel_d <- which(rlasso(Xc, S_r[, j], post = TRUE, intercept = FALSE)$index)
+    sel   <- union(sel_y, sel_d)
+    Xraw  <- cbind(S[, -j, drop = FALSE], C)
+    M     <- cbind(W, Xraw[, sel, drop = FALSE])
+    d     <- S[, j]
+    fit   <- lm(y ~ d + M)
+    if (anyNA(coef(fit))) {                       # drop perfectly collinear columns, refit
+      keep <- !is.na(coef(fit)[-(1:2)])
+      M <- M[, keep, drop = FALSE]; fit <- lm(y ~ d + M)
+    }
+    est   <- unname(coef(fit)["d"])
+    se_hc <- sqrt(vcovHC(fit, type = "HC1")["d", "d"])
+    se_cl <- if (is.null(cluster)) NA else
+      sqrt(vcovCL(fit, cluster = cluster, type = "HC1")["d", "d"])
+    data.frame(skill = colnames(S)[j], est = est, se_hc = se_hc, se_cl = se_cl,
+               n_sel_wage = length(sel_y), n_sel_skill = length(sel_d), n_union = length(sel))
+  })
+  r <- do.call(rbind, out)
+  r$p_hc <- 2 * pnorm(-abs(r$est / r$se_hc))
+  r$p_cl <- 2 * pnorm(-abs(r$est / r$se_cl))
+  r$p_cl_bonf <- p.adjust(r$p_cl, "bonferroni")
+  r$p_cl_holm <- p.adjust(r$p_cl, "holm")
+  r$premium_pct <- 100 * (exp(r$est) - 1)
+  r
+}
+
+C500 <- make_C(500)
+pds_full <- cache("pds_full.rds", pds_manual(y, S_mat, X_ctrl, C500, cluster = cl_id))
+print(pds_full, digits = 3, row.names = FALSE)
+# n_sel_wage / n_sel_skill / n_union show how sparse the plug-in Lasso actually is:
+# this links the "dense" prediction finding to the sparsity assumption behind PDS.
+```
+
+## B6. Same 5,000 ads: PDS vs DSL
+
+```{r B6-same-sample}
+set.seed(42)
+sub_idx <- sample(seq_len(nrow(jobs)), 5000)
+
+run_dsl <- function(y, S, W, C, idx) {
+  X   <- cbind(as.matrix(S[idx, ]), as.matrix(C[idx, ]))
+  X   <- X[, colSums(X) > 0 & colSums(X) < nrow(X), drop = FALSE]
+  qrW <- qr(cbind(1, as.matrix(W[idx, ])))
+  X_r <- qr.resid(qrW, X); colnames(X_r) <- colnames(X)   # controls W partialled out
+  y_r <- qr.resid(qrW, y[idx])
+  H   <- which(grepl("^SK_", colnames(X_r)))
+  fit <- desla(X = X_r, y = y_r, H = H, alphas = 0.05, parallel = TRUE, threads = 4)
+  est <- as.numeric(fit$bhat); se <- as.numeric(fit$standard_errors)
+  list(table = data.frame(skill = colnames(X_r)[H], est = est, se = se,
+                          p = 2 * pnorm(-abs(est / se))),
+       wald = fit$wald_test$joint_test)
+}
+
+pds_sub <- cache("pds_sub.rds", pds_manual(y[sub_idx], S_mat[sub_idx, ],
+                                           X_ctrl[sub_idx, ], C500[sub_idx, ]))
+dsl_sub <- cache("dsl_sub.rds", run_dsl(y, S_mat, X_ctrl, C500, sub_idx))
+
+cmp3 <- data.frame(
+  skill    = pds_full$skill,
+  PDS_full = pds_full$est,
+  PDS_5k   = pds_sub$est[match(pds_full$skill, pds_sub$skill)],
+  DSL_5k   = dsl_sub$table$est[match(pds_full$skill, dsl_sub$table$skill)],
+  SE_PDS5k = pds_sub$se_hc[match(pds_full$skill, pds_sub$skill)],
+  SE_DSL5k = dsl_sub$table$se[match(pds_full$skill, dsl_sub$table$skill)],
+  p_DSL_bonf = p.adjust(dsl_sub$table$p, "bonferroni")[match(pds_full$skill, dsl_sub$table$skill)])
+print(cmp3, digits = 3, row.names = FALSE)
+print(dsl_sub$wald)
+# PDS_5k close to DSL_5k -> earlier gap was the sample. PDS_5k close to PDS_full
+# but far from DSL_5k -> it is the method.
+```
+
+## B7. Expanded-controls sensitivity
+
+```{r B7-expanded}
+# Slow for k = 2000 (dense matrix, 26 Lasso fits). Remove 2000 if it takes too long.
+sens <- cache("pds_sens.rds", do.call(rbind, lapply(c(250, 500, 1000, 2000), function(k) {
+  r <- pds_manual(y, S_mat, X_ctrl, make_C(k))
+  data.frame(k_controls = k, r[, c("skill", "est", "se_hc", "n_union")])
+})))
+print(reshape(sens[, c("k_controls", "skill", "est")], idvar = "skill",
+              timevar = "k_controls", direction = "wide"), digits = 3, row.names = FALSE)
+```
+
+## B8. Factor-augmented check with the new skill definitions
+
+```{r B8-factor-augmented}
+pca_inf <- cache("pca_inf.rds",
+  prcomp_irlba(X_text_bin[, f_all[ctrl_ok]], n = r_opt, center = TRUE, scale. = TRUE))
+fit_fa_new <- lm(y ~ S_mat + as.matrix(X_ctrl) + pca_inf$x)
+fa_res <- coeftest(fit_fa_new, vcov = vcovCL(fit_fa_new, cluster = cl_id, type = "HC1"))
+print(round(fa_res[grepl("^S_mat", rownames(fa_res)), ], 4))
+```
+
+## B9. Final forest plot: PDS (full, clustered) vs DSL (5k) vs factor-augmented
+
+```{r B9-forest, fig.width = 8.5, fig.height = 6}
+skill_labels <- c(SK_python = "Python", SK_sql = "SQL", SK_excel = "Excel", SK_cloud = "Cloud",
+                  SK_aws = "AWS", SK_ai = "AI", SK_machine_learning = "Machine Learning",
+                  SK_leadership = "Leadership", SK_managerial = "Managerial Resp.",
+                  SK_communication = "Communication", SK_sales = "Sales",
+                  SK_nursing = "Nursing", SK_accounting = "Accounting")
+z <- qnorm(0.975)
+
+forest_df <- bind_rows(
+  data.frame(skill = pds_full$skill, Method = "PDS (full N, clustered SE)",
+             Est = pds_full$est, Low = pds_full$est - z * pds_full$se_cl,
+             High = pds_full$est + z * pds_full$se_cl),
+  data.frame(skill = dsl_sub$table$skill, Method = "DSL (N = 5,000)",
+             Est = dsl_sub$table$est, Low = dsl_sub$table$est - z * dsl_sub$table$se,
+             High = dsl_sub$table$est + z * dsl_sub$table$se)
+) %>%
+  mutate(Skill = skill_labels[skill],
+         Method = factor(Method, levels = c("PDS (full N, clustered SE)", "DSL (N = 5,000)", fa_lab)))
+ord <- forest_df %>% filter(Method == "PDS (full N, clustered SE)") %>% arrange(Est) %>% pull(Skill)
+forest_df$Skill <- factor(forest_df$Skill, levels = ord)
+
+p_forest <- ggplot(forest_df, aes(x = Est, y = Skill, color = Method)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40", linewidth = 0.6) +
+  geom_errorbar(aes(xmin = Low, xmax = High), orientation = "y",
+                width = 0.25, linewidth = 0.65, position = position_dodge(width = 0.6)) +
+  geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
+  scale_color_manual(values = setNames(c("#1B4F72", "#C0392B"), levels(forest_df$Method))) +
+  labs(title = "Skill Wage Premia Across PDS vs. DSL Methods (Raw-Text Skill Definitions)",
+       subtitle = "95% Pointwise Confidence Intervals (Binary Skill Presence)",
+       x = "Estimated Effect on Log Annual Base Wage", y = NULL, color = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold"),
+        axis.text.y = element_text(color = "black", size = 10),
+        plot.background = element_rect(fill = "#F5F7FA"),
+        panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
+print(p_forest)
+ggsave("skill_premia_new_3way.png", plot = p_forest, width = 8.5, height = 6, dpi = 300, bg = "#F5F7FA")
+```
