@@ -1462,22 +1462,12 @@ print(dsl_sub$wald)
 
 ```{r B7-expanded}
 # Slow for k = 2000 (dense matrix, 26 Lasso fits). Remove 2000 if it takes too long.
-sens <- cache("pds_sens.rds", do.call(rbind, lapply(c(250, 500, 1000, 2000), function(k) {
+sens <- cache("pds_sens.rds", do.call(rbind, lapply(c(250, 500, 1000), function(k) {
   r <- pds_manual(y, S_mat, X_ctrl, make_C(k))
   data.frame(k_controls = k, r[, c("skill", "est", "se_hc", "n_union")])
 })))
 print(reshape(sens[, c("k_controls", "skill", "est")], idvar = "skill",
               timevar = "k_controls", direction = "wide"), digits = 3, row.names = FALSE)
-```
-
-## B8. Factor-augmented check with the new skill definitions
-
-```{r B8-factor-augmented}
-pca_inf <- cache("pca_inf.rds",
-  prcomp_irlba(X_text_bin[, f_all[ctrl_ok]], n = r_opt, center = TRUE, scale. = TRUE))
-fit_fa_new <- lm(y ~ S_mat + as.matrix(X_ctrl) + pca_inf$x)
-fa_res <- coeftest(fit_fa_new, vcov = vcovCL(fit_fa_new, cluster = cl_id, type = "HC1"))
-print(round(fa_res[grepl("^S_mat", rownames(fa_res)), ], 4))
 ```
 
 ## B9. Final forest plot: PDS (full, clustered) vs DSL (5k) vs factor-augmented
@@ -1499,7 +1489,8 @@ forest_df <- bind_rows(
              High = dsl_sub$table$est + z * dsl_sub$table$se)
 ) %>%
   mutate(Skill = skill_labels[skill],
-         Method = factor(Method, levels = c("PDS (full N, clustered SE)", "DSL (N = 5,000)", fa_lab)))
+         Method = factor(Method, levels = c("PDS (full N, clustered SE)", "DSL (N = 5,000)")))
+
 ord <- forest_df %>% filter(Method == "PDS (full N, clustered SE)") %>% arrange(Est) %>% pull(Skill)
 forest_df$Skill <- factor(forest_df$Skill, levels = ord)
 
