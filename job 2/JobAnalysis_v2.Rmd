@@ -1085,7 +1085,7 @@ ggsave("tree_clusters_lollipop.png", plot = p_clusters, width = 9.5, height = 5.
 
 # Final Prediction Comparison
 
-Paired t-test on test squared errors vs. Ridge, with Holm adjustment over all 10 comparisons.
+Paired t-test on test squared errors vs. Ridge, with Holm adjustment over all 8 comparisons.
 
 ```{r dm-table}
 pred_list <- list(
@@ -1237,10 +1237,21 @@ build_design <- function(dfm_full, train_idx, ctrl, y) {
 }
 
 # Core models for robustness rows: Baseline OLS, Ridge, Lasso, Elastic Net, PCA (fixed r), PLS (fixed M)
-run_models_lite <- function(D, r_pca = 39, m_pls = 5, seed = 42) {
+run_models_lite <- function(D, r_pca = r_opt, m_pls = m_opt, seed = 42,
+                            train_cluster = NULL, test_cluster = NULL) {
   p_c <- ncol(D$W_tr); p_t <- ncol(D$Xt_tr)
   X_tr <- cbind(D$W_tr, D$Xt_tr); X_te <- cbind(D$W_te, D$Xt_te)
-  set.seed(seed); fid <- sample(rep(1:10, length.out = length(D$y_tr)))
+
+  # Random 10-fold CV for random splits; employer-grouped 10-fold CV for grouped splits
+  set.seed(seed)
+  if (is.null(train_cluster)) {
+    fid <- sample(rep(1:10, length.out = length(D$y_tr)))
+  } else {
+    u_cl <- unique(train_cluster)
+    cl_fold <- setNames(sample(rep(1:10, length.out = length(u_cl))), u_cl)
+    fid <- unname(cl_fold[train_cluster])
+  }
+
   pf <- c(rep(0, p_c), rep(1, p_t))
   pred <- list()
 
@@ -1268,7 +1279,17 @@ run_models_lite <- function(D, r_pca = 39, m_pls = 5, seed = 42) {
   e2_r <- (D$y_te - pred$Ridge)^2
   tab <- do.call(rbind, lapply(names(pred), function(m) {
     met <- eval_model(pred[[m]], D$y_te)
-    p <- if (m == "Ridge") NA else t.test(e2_r - (D$y_te - pred[[m]])^2)$p.value
+    if (m == "Ridge") {
+      p <- NA
+    } else {
+      diff <- e2_r - (D$y_te - pred[[m]])^2
+      if (is.null(test_cluster)) {
+        p <- t.test(diff)$p.value
+      } else {
+        se_cl <- sqrt(as.numeric(vcovCL(lm(diff ~ 1), cluster = test_cluster, type = "HC1")))
+        p <- 2 * pt(-abs(mean(diff) / se_cl), df = length(unique(test_cluster)) - 1)
+      }
+    }
     data.frame(Model = m, MSPE = met[["MSPE"]], OOS_R2 = met[["OOS_R2"]], p_vs_Ridge = p)
   }))
   tab$p_holm <- p.adjust(tab$p_vs_Ridge, method = "holm")
@@ -1293,7 +1314,15 @@ test_groups   <- names(g_sizes)[cumsum(g_sizes) <= 0.2 * nrow(jobs)]
 train_idx_grp <- which(!cl_id %in% test_groups)
 cat(sprintf("Grouped split: %d train / %d test ads, %d test employers\n",
             length(train_idx_grp), nrow(jobs) - length(train_idx_grp), length(test_groups)))
-res_grp <- cache("res_grp.rds", run_models_lite(build_design(dfm_raw, train_idx_grp, X_ctrl, y)))
+
+res_grp <- cache(
+  "res_grp.rds",
+  run_models_lite(
+    build_design(dfm_raw, train_idx_grp, X_ctrl, y),
+    train_cluster = cl_id[train_idx_grp],
+    test_cluster  = cl_id[-train_idx_grp]
+  )
+)
 
 robust_tab <- rbind(
   cbind(Spec = "Original filter (v1), random split",  res_v1$table),
@@ -1361,7 +1390,8 @@ print(meas_tab)
 ```{r B5-pds}
 # Text controls: binary stems, minus any feature that literally contains a target skill
 drop_comp <- c("python", "sql", "mysql", "postgresql", "excel", "cloud", "aw", "ai", "genai",
-               "artifici", "leadership", "sale", "nurs", "rn", "account", "gaap", "bookkeep")
+               "artifici", "leadership", "manag", "communic", "sale", "nurs", "rn",
+               "account", "gaap", "bookkeep")
 drop_phr  <- c("machin_learn", "deep_learn", "communic_skill", "written_communic",
                "verbal_communic", "oral_communic", "written_verbal", "verbal_written",
                "direct_report", "peopl_manag", "team_manag", "staff_manag", "project_manag",
@@ -1462,15 +1492,28 @@ print(dsl_sub$wald)
 
 ```{r B7-expanded}
 # Slow for k = 2000 (dense matrix, 26 Lasso fits). Remove 2000 if it takes too long.
-sens <- cache("pds_sens.rds", do.call(rbind, lapply(c(250, 500, 1000), function(k) {
-  r <- pds_manual(y, S_mat, X_ctrl, make_C(k))
-  data.frame(k_controls = k, r[, c("skill", "est", "se_hc", "n_union")])
-})))
+sens_250  <- cache("pds_sens_250.rds",  pds_manual(y, S_mat, X_ctrl, make_C(250)))
+sens_1000 <- cache("pds_sens_1000.rds", pds_manual(y, S_mat, X_ctrl, make_C(1000)))
+
+sens <- rbind(
+  data.frame(k_controls = 250,  sens_250[,  c("skill", "est", "se_hc", "n_union")]),
+  data.frame(k_controls = 500,  pds_full[,  c("skill", "est", "se_hc", "n_union")]),
+  data.frame(k_controls = 1000, sens_1000[, c("skill", "est", "se_hc", "n_union")])
+)
 print(reshape(sens[, c("k_controls", "skill", "est")], idvar = "skill",
               timevar = "k_controls", direction = "wide"), digits = 3, row.names = FALSE)
+
+print(reshape(sens[, c("k_controls", "skill", "n_union")], idvar = "skill",
+              timevar = "k_controls", direction = "wide"), row.names = FALSE)
+```
+Look how n_union scales from k = 250 to 1000.
+
+```{r}
+print(reshape(sens[, c("k_controls", "skill", "n_union")], idvar = "skill",
+              timevar = "k_controls", direction = "wide"), row.names = FALSE)
 ```
 
-## B9. Final forest plot: PDS (full, clustered) vs DSL (5k) vs factor-augmented
+## B9. Final forest plot: PDS (full, clustered) vs DSL (5k) 
 
 ```{r B9-forest, fig.width = 8.5, fig.height = 6}
 skill_labels <- c(SK_python = "Python", SK_sql = "SQL", SK_excel = "Excel", SK_cloud = "Cloud",
@@ -1501,14 +1544,15 @@ p_forest <- ggplot(forest_df, aes(x = Est, y = Skill, color = Method)) +
   geom_point(size = 2.2, position = position_dodge(width = 0.6)) +
   scale_color_manual(values = setNames(c("#1B4F72", "#C0392B"), levels(forest_df$Method))) +
   labs(title = "Skill Wage Premia Across PDS vs. DSL Methods (Raw-Text Skill Definitions)",
-       subtitle = "95% Pointwise Confidence Intervals (Binary Skill Presence)",
+       subtitle = "95% Pointwise CIs (Binary Presence; PDS: Employer-Clustered SE, DSL: Unclustered SE)",
        x = "Estimated Effect on Log Annual Base Wage", y = NULL, color = NULL) +
   theme_minimal(base_size = 11) +
   theme(legend.position = "bottom", panel.grid.minor = element_blank(),
         plot.title = element_text(face = "bold"),
         axis.text.y = element_text(color = "black", size = 10),
+        plot.subtitle = element_text(size = 9.5),
         plot.background = element_rect(fill = "#F5F7FA"),
         panel.background = element_rect(fill = "#F5F7FA", colour = "#F5F7FA"))
 print(p_forest)
-ggsave("skill_premia_new_3way.png", plot = p_forest, width = 8.5, height = 6, dpi = 300, bg = "#F5F7FA")
+ggsave("skill_premia_new_2way.png", plot = p_forest, width = 8.5, height = 6, dpi = 300, bg = "#F5F7FA")
 ```

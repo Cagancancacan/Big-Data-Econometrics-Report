@@ -53,7 +53,7 @@ jobs <- kaggleData %>%
     # Clean control variables (replace NAs with explicit categories)
     exp_level = replace_na(formatted_experience_level, "Not_Specified"),
     work_type = replace_na(formatted_work_type, "Not_Specified"),
-    remote    = if_else(is.na(remote_allowed), 0L, 1L),
+    remote = if_else(remote_allowed %in% 1, 1L, 0L),
     # Extract 2-letter US state from strings like "Austin, TX"
     state     = replace_na(str_extract(location, ",\\s*([A-Z]{2})$", group = 1), "Other")
   ) %>%
@@ -65,6 +65,27 @@ set.seed(42)
 if (nrow(jobs) > N_sample) {
   jobs <- slice_sample(jobs, n = N_sample)
 }
+
+# (a) How is remote_allowed coded? (should be only 1 and NA)
+print(table(kaggleData$remote_allowed, useNA = "ifany"))
+
+# (b) Correct numbers for the "pay transparency" claim on slide 26
+any_pay  <- !is.na(kaggleData$max_salary) | !is.na(kaggleData$med_salary) |
+            !is.na(kaggleData$min_salary) | !is.na(kaggleData$normalized_salary)
+base_pay <- any_pay & kaggleData$compensation_type %in% "BASE_SALARY"
+cat(sprintf(
+  "All postings: %d | any pay info: %.1f%% | base-salary info: %.1f%% | final analysis sample: %.1f%%\n",
+  nrow(kaggleData), 100 * mean(any_pay), 100 * mean(base_pay), 100 * nrow(jobs) / nrow(kaggleData)))
+
+# (c) How many ads fall into state = "Other", and what do their locations look like?
+cat(sprintf("state = 'Other': %d ads (%.1f%%)\n",
+            sum(jobs$state == "Other"), 100 * mean(jobs$state == "Other")))
+print(head(sort(table(jobs$location[jobs$state == "Other"]), decreasing = TRUE), 10))
+
+# (d) Employer concentration (motivates the grouped split and clustered SEs)
+emp <- sort(table(jobs$company_id, useNA = "ifany"), decreasing = TRUE)
+cat(sprintf("Distinct employers: %d | top-10 employers' share of ads: %.1f%%\n",
+length(emp), 100 * sum(head(emp, 10)) / nrow(jobs)))
 
 # Free the raw Kaggle table from RAM immediately
 rm(kaggleData)
